@@ -18,7 +18,7 @@ log = logging.getLogger(__name__)
 MAX_AUTOMATIC_RETRIES = 4  # 15m, 30m, 1h, 2h; then parked for review
 RECLAIM_AFTER_SECONDS = 6 * 3600
 RECONNECT_REASON = "yahoo_reconnect_required"
-RECLAIMABLE_REASONS = ("execution_failed", RECONNECT_REASON)
+RECLAIMABLE_REASONS = ("execution_failed", "results_not_ready", RECONNECT_REASON)
 
 
 def reconnect_required(exc, league_id: str) -> bool:

@@ -110,3 +110,54 @@ def test_refresh_collects_news_even_when_llm_budget_exhausted(tmp_path, monkeypa
     assert saved is not None
     assert saved["items"][0]["text"] == "Three snaps."
     assert result.league_id == "L"
+
+
+def _refresh_with_recap_error(tmp_path, monkeypatch, error):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.services.refresh_service import refresh_league
+
+    monkeypatch.setattr("app.services.refresh_service.GraderService.run", AsyncMock(return_value=_entry()))
+    monkeypatch.setattr("app.services.refresh_service._llm_over_budget", AsyncMock(return_value=True))
+    monkeypatch.setattr("app.services.player_context.collect_player_news", AsyncMock())
+    monkeypatch.setattr("app.services.generation.planner.collect", AsyncMock())
+    candidates = AsyncMock()
+    monkeypatch.setattr("app.services.generation.planner.collect_analyst", candidates)
+    monkeypatch.setattr("app.services.analyst.generate_analyst", AsyncMock(side_effect=error))
+
+    @asynccontextmanager
+    async def fence():
+        yield SimpleNamespace(get=AsyncMock(return_value=SimpleNamespace(series_id="series")))
+
+    platform = SimpleNamespace(get_nfl_state=AsyncMock(return_value={}))
+    run = refresh_league(platform, "L", cache_dir=tmp_path, generation_fence=fence)
+    return run, candidates
+
+
+def test_recap_collection_failure_does_not_fail_the_data_refresh(tmp_path, monkeypatch):
+    # Mutation: letting a recap source error escape parks the league's data
+    # refresh, and every weekly rollover becomes a dead dashboard.
+    from app.services.chain_cache import ChainCache
+    from app.services.generation.readiness import ResultsNotReady
+
+    for error in (RuntimeError("recap_collection_failed: matchups:9:source_exception"), ResultsNotReady(9)):
+        run, candidates = _refresh_with_recap_error(tmp_path, monkeypatch, error)
+        entry = asyncio.run(run)
+        assert entry.league_id == "L"
+        assert ChainCache(tmp_path).read("L") is not None
+        candidates.assert_awaited()  # later steps still run
+
+
+def test_job_level_failures_during_recap_collection_still_stop_the_refresh(tmp_path, monkeypatch):
+    # Mutation: a blanket except swallows throttling or a lost lease.
+    import pytest
+    from app.services.generation.store import Held, OwnershipLost
+
+    from sleeper_dynasty.api.yahoo import YahooRateLimitError
+
+    for error in (YahooRateLimitError("slow down"), OwnershipLost("lease lost"), Held("provider_grant_changed")):
+        run, _ = _refresh_with_recap_error(tmp_path, monkeypatch, error)
+        with pytest.raises(type(error)):
+            asyncio.run(run)
