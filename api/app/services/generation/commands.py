@@ -99,8 +99,17 @@ async def submit_refresh(db, league_id: str, actor_id: str, *,
         GenerationOperation.kind == kind,
         GenerationOperation.state.in_(("queued", "running", "held", "needs_attention")))
         .order_by(GenerationOperation.created_at.desc()).limit(1))
+    superseded = False
     if active:
-        return await remember(active)
+        outcome = ""
+        if active.state == "needs_attention":
+            # A parked free refresh must not block its league indefinitely.
+            from app.services.generation.refresh_retry import reclaim_parked
+            outcome = await reclaim_parked(db, active)
+        if outcome != "superseded":
+            return await remember(active)
+        superseded = True
+        await db.flush()  # release the active key before its replacement is inserted
     last = await db.scalar(select(GenerationOperation).where(
         GenerationOperation.league_id == league_id,
         GenerationOperation.kind == kind).order_by(
@@ -116,7 +125,7 @@ async def submit_refresh(db, league_id: str, actor_id: str, *,
     # scheduler requests retain their cooldown instead of undoing cancellation.
     replace_cancelled = (last and last.state in ("cancelled", "superseded")
                          and actor_kind in ("member", "admin"))
-    if (last and last.created_at > stamp() - interval
+    if (last and last.created_at > stamp() - interval and not superseded
             and not (cache_missing and last.state == "succeeded") and not replace_cancelled):
         return await remember(last)
     connection = await db.get(YahooConnection, actor_id) if ".l." in league_id else None

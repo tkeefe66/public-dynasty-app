@@ -9,7 +9,11 @@ from typing import Any
 from sleeper_dynasty.models.scoring import ThresholdBonus, has_threshold_bonuses
 from sleeper_dynasty.util.atomic import write_json_atomic
 
-DEFAULT_TTL = 24 * 3600
+# Age past which a served build is reported as stale. It is NOT a read expiry:
+# a build that outlives a failed refresh is still the last good data, and a
+# page that refuses it turns one failed job into an outage.
+STALE_AFTER_SECONDS = 24 * 3600
+DEFAULT_TTL = STALE_AFTER_SECONDS  # retained name for callers that opt into expiry
 
 SCHEMA_VERSION = 17  # bumped: v2 Results/Assets signals (expected_wins reads 0.0 as a real value)
 
@@ -204,13 +208,16 @@ class ChainCache:
         return self.cache_dir / f"chain_{league_id}.json"
 
     def read(
-        self, league_id: str, max_age_seconds: int = DEFAULT_TTL,
+        self, league_id: str, max_age_seconds: int | None = None,
         *, owner_identity_version: str | None = None,
     ) -> ChainCacheEntry | None:
         path = self._path(league_id)
         if not path.exists():
             return None
-        if time.time() - path.stat().st_mtime > max_age_seconds:
+        # Age only expires an entry for callers that ask. Serving routes pass
+        # nothing and get the last good build however old it is.
+        if (max_age_seconds is not None
+                and time.time() - path.stat().st_mtime > max_age_seconds):
             return None
         with open(path) as f:
             raw = json.load(f)
@@ -258,6 +265,11 @@ class ChainCache:
         known = {f.name for f in fields(ChainCacheEntry)}
         raw = {k: v for k, v in raw.items() if k in known}
         return ChainCacheEntry(**raw)
+
+    def built_at(self, league_id: str) -> float | None:
+        """When the stored build was written (epoch seconds), or None if absent."""
+        path = self._path(league_id)
+        return path.stat().st_mtime if path.exists() else None
 
     def write(self, league_id: str, entry: ChainCacheEntry) -> None:
         write_json_atomic(self._path(league_id), asdict(entry))

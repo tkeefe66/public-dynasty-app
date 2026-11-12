@@ -1,10 +1,17 @@
 import type { MyLeague } from "./api";
 
+/** The worker parks a refused Yahoo credential under this reason. */
+export const YAHOO_RECONNECT = "yahoo_reconnect_required";
+
 /** Availability alone must never claim that a refresh is running. */
 export function leagueStatus(league: Pick<MyLeague, "warm" | "refresh_job">): string {
   if (league.refresh_job?.state === "queued" && league.refresh_job.reason === "yahoo_rate_limited") {
     return "Yahoo cooldown · auto-retry";
   }
+  if (league.refresh_job?.state === "queued" && league.refresh_job.reason === "execution_failed") {
+    return "Retrying";
+  }
+  if (league.refresh_job?.reason === YAHOO_RECONNECT) return "Reconnect Yahoo";
   switch (league.refresh_job?.state) {
     case "queued": return league.warm ? "Update queued" : "Queued";
     case "running": return league.warm ? "Updating" : "Building";
@@ -21,6 +28,9 @@ export function leagueStatus(league: Pick<MyLeague, "warm" | "refresh_job">): st
 export function refreshErrorMessage(reason?: string, state?: string): string {
   if (reason === "yahoo_rate_limited") {
     return "Yahoo is limiting API access right now. Please wait before retrying. Your league is saved, and completed seasons will be reused.";
+  }
+  if (reason === YAHOO_RECONNECT) {
+    return "Yahoo refused this league's connection, so its data can't refresh. Reconnect Yahoo and the refresh restarts.";
   }
   if (state === "held") {
     return "This refresh is paused. Your league is saved; the administrator can resume it.";

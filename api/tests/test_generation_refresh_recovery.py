@@ -18,6 +18,7 @@ from app.services.generation.models import (
     stamp,
 )
 from app.services.generation.store import Conflict, Held
+from app.services.generation.refresh_retry import MAX_AUTOMATIC_RETRIES
 from app.services.generation.worker import Worker
 from tests.test_generation_gateway import FakeTransport, seed_job
 
@@ -76,6 +77,9 @@ async def test_resumed_analyst_and_ordinary_refresh_cannot_run_together(maker):
 @pytest.mark.asyncio
 async def test_failed_refresh_waits_for_review_then_runs_one_new_attempt_without_paid_work(maker, tmp_path, monkeypatch):
     await seed_refresh(maker, state="queued")
+    async with maker.begin() as db:
+        # The automatic retry allowance is already spent; see test_refresh_retry.
+        (await db.get(GenerationOperation, "job")).retry_count = MAX_AUTOMATIC_RETRIES
     client = SimpleNamespace(close=AsyncMock())
     connected = AsyncMock(return_value=client)
     monkeypatch.setattr("app.services.platform_client.connected_client", connected)
@@ -85,7 +89,7 @@ async def test_failed_refresh_waits_for_review_then_runs_one_new_attempt_without
     worker = Worker(maker, tmp_path, transport=transport, epoch="test-epoch")
 
     assert await worker.tick()
-    assert not await worker.tick()  # A permanent failure never retries itself.
+    assert not await worker.tick()  # A spent allowance never retries itself.
     async with maker.begin() as db:
         stopped = await db.get(GenerationOperation, "job")
         assert (stopped.state, stopped.reason) == ("needs_attention", "execution_failed")

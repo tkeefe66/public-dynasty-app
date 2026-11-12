@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -12,7 +13,7 @@ from app.deps import get_cache_dir
 from app.ratelimit import limiter, og_card_only
 from app.models.league import DashboardResp
 from app.services.aggregations import build_dashboard
-from app.services.chain_cache import ChainCache
+from app.services.chain_cache import STALE_AFTER_SECONDS, ChainCache
 from app.services.franchise_redesign import model_for
 from app.services.identity import apply_name_overrides
 from app.services.leaderboard import load_prev_ratings
@@ -71,7 +72,14 @@ def league(
         owner_identity_version=entry.owner_identity_version,
     )
     is_in_season = datetime.now().month in {9, 10, 11, 12, 1}
-    return build_dashboard(
+    resp = build_dashboard(
         entry, year=year_val, lens=lens,
         prev_ratings=prev_ratings, is_in_season=is_in_season,
     )
+    # The last good build is served however old it is; say how old, so a
+    # refresh that has been failing reads as dated figures, never as current.
+    built_at = cache.built_at(league_id)
+    if built_at is not None:
+        resp.built_at = built_at
+        resp.stale = time.time() - built_at > STALE_AFTER_SECONDS
+    return resp

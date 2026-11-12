@@ -11,7 +11,7 @@ from sqlalchemy import select, update
 
 from app.services.generation.models import GenerationControl
 from app.services.generation.store import digest, dump
-from app.services.recap_monitor.collect import collect, owner
+from app.services.recap_monitor.collect import collect, owner, refresh_failures
 from app.services.recap_monitor.mail import deliver, resend
 from app.services.recap_monitor.models import RecapMonitorAlert, RecapMonitorState
 from app.services.recap_monitor.recovery import recover
@@ -83,6 +83,7 @@ async def tick(config, maker, cache_dir, *, now=None, collect=collect, send=deli
         try:
             async with asyncio.timeout(240):
                 items = await collect(config, maker, cache_dir, now, previous)
+                items.extend(await refresh_failures(maker))
                 for index, item in enumerate(items):
                     if item.get('recoverable') and item['status'] == 'pending':
                         items[index] = await recovery_step(config, maker, token, item, now)

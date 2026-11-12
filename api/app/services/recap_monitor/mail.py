@@ -27,6 +27,11 @@ def message(item, recipient, sender):
         reason = f"Week {week} results are incomplete. Provider scores or lineups are not ready; AI writing has not started."
     elif item.get('reason') == 'recap_dependency_changed':
         reason = 'This recap is blocked because earlier-week evidence was marked as changed. Data refreshes may succeed while writing remains blocked.'
+    elif item.get('reason') == 'data_refresh_stopped':
+        reason = ('The Yahoo connection for this league was refused, so its data cannot refresh.'
+                  if cause == 'yahoo_reconnect_required' else
+                  'The data refresh for this league failed after its automatic retries. '
+                  'The last good build is still being shown.')
     elif cause:
         reason += '. Job cause: ' + str(cause).replace('_', ' ')
     action = str(item.get('action', 'Review the recap monitor in the admin dashboard.'))
@@ -39,7 +44,9 @@ def message(item, recipient, sender):
                 else datetime.fromtimestamp(item[key], ZoneInfo('America/Denver')).strftime('%b %d, %I:%M %p %Z')
                 if key == 'last_progress_at' and item[key]
                 else str(item[key])) for key in fields if key in labels and key in item]
-    lines = ['Your weekly recap needs attention', '', 'WHAT HAPPENED', reason,
+    title = ('A league data refresh stopped' if item.get('reason') == 'data_refresh_stopped'
+             else 'Your weekly recap needs attention')
+    lines = [title, '', 'WHAT HAPPENED', reason,
              '', 'WHAT TO DO', action]
     if details:
         lines.extend(['', 'DETAILS', *(f'{label}: {value}' for label, value in details)])
@@ -53,7 +60,7 @@ def message(item, recipient, sender):
 <meta name="viewport" content="width=device-width, initial-scale=1"></head>
 <body style="margin:0;background:#f5f6f8;color:#202630;font-family:Arial,Helvetica,sans-serif">
 <main style="max-width:560px;margin:0 auto;padding:32px 24px;background:#ffffff">
-<h1 style="font-size:26px;line-height:1.25;margin:0 0 28px">Your weekly recap needs attention</h1>
+<h1 style="font-size:26px;line-height:1.25;margin:0 0 28px">{escape(title)}</h1>
 <h2 style="font-size:16px;margin:0 0 8px">What happened</h2>
 <p style="font-size:16px;line-height:1.6;margin:0 0 24px">{escape(reason)}</p>
 <h2 style="font-size:16px;margin:0 0 8px">What to do</h2>

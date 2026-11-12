@@ -175,3 +175,35 @@ async def collect(config, maker, cache_dir, now, previous):
                                      'recoverable': False,
                                      'action': 'Review source access or league mapping; no replacement writing authorized'})
     return observations
+
+
+async def refresh_failures(maker):
+    """Parked free data refreshes, one help item per league.
+
+    Automatic retries are already spent by the time a job parks, so this is
+    the first point at which a person is needed. League-wide, not limited to
+    the monitored recap series: a stopped import blocks every surface.
+    """
+    from app.services.generation.commands import FREE_REFRESH_KINDS
+    from app.services.generation.models import GenerationOperation
+    items = []
+    async with maker() as db:
+        jobs = (await db.scalars(select(GenerationOperation).where(
+            GenerationOperation.kind.in_(FREE_REFRESH_KINDS),
+            GenerationOperation.state == 'needs_attention',
+            GenerationOperation.reason != 'results_not_ready',
+        ).order_by(GenerationOperation.league_id, GenerationOperation.kind))).all()
+        for job in jobs:
+            name = await db.scalar(select(LeagueMembership.league_name).where(
+                LeagueMembership.league_id == job.league_id,
+                LeagueMembership.league_name.is_not(None)).limit(1))
+            reconnect = job.reason == 'yahoo_reconnect_required'
+            items.append(dict(
+                key='refresh:' + job.id, status='help',
+                reason='data_refresh_stopped', job_reason=job.reason, job_id=job.id,
+                league_name=name or job.league_id, last_progress_at=job.updated_at,
+                progress=job.id, recoverable=False,
+                action=('Reconnect Yahoo from Add a league. The refresh restarts on its own once the connection is valid.'
+                        if reconnect else
+                        'Open Admin, Needs your review, and copy the issue details. The app retries it every six hours; saved data stays visible meanwhile.')))
+    return items

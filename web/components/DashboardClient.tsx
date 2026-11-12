@@ -4,6 +4,7 @@ import { SeasonMembershipNotice } from "./SeasonMembershipNotice";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, dashboard, getMe, getProfiles, myLeagues, refreshStream } from "@/lib/api";
 import { DashboardResp, DashboardYear, Lens, ProfilesMap } from "@/lib/types";
+import { YAHOO_RECONNECT } from "@/lib/league-status";
 import { ProgressModal } from "./ProgressModal";
 import { DashboardSkeleton } from "./DashboardSkeleton";
 import { LeagueHeader } from "./LeagueHeader";
@@ -105,6 +106,7 @@ export function DashboardClient({ leagueId, initialYear, initialLens, initialTab
           setEvents((cur) => [...cur, ev]);
           if (ev.stage === "error") {
             setRefreshing(false);
+            if (ev.reason === YAHOO_RECONNECT) setYahooReconnect(true);
             setError(ev.message || "The refresh stopped before it finished. Try again.");
             return;
           }
@@ -220,6 +222,16 @@ export function DashboardClient({ leagueId, initialYear, initialLens, initialTab
           >
             {refreshProblem && !retryStopped ? "Check status" : "Try again"}
           </button>
+        </div>
+      )}
+
+      {/* The last good build outlives a refresh that stopped. Say so plainly:
+          dated figures are useful, dated figures passing as current are not. */}
+      {data.stale && data.built_at != null && !error && (
+        <div role="status" className="mb-4 border border-ink px-3 py-2">
+          <span className="font-mono text-figure text-dim">
+            Showing the last completed update from {new Date(data.built_at * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" })}. A newer refresh has not finished yet.
+          </span>
         </div>
       )}
 

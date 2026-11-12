@@ -19,7 +19,7 @@ function league(id: string, state?: string, warm = false): MyLeague {
   return {
     league_id: id, name: id, season: null, warm, sleeper_roster_id: null,
     added_at: "2026-10-09T04:10:42Z",
-    refresh_job: state ? { id: `${id}-job`, state, reason: "execution_failed" } : null,
+    refresh_job: state ? { id: `${id}-job`, state, reason: state === "queued" ? "" : "execution_failed" } : null,
   };
 }
 

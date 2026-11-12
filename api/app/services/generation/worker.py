@@ -217,6 +217,12 @@ class Worker:
                 defer_refresh,
                 throttle_error,
             )
+            from app.services.generation.commands import FREE_REFRESH_KINDS
+            from app.services.generation.refresh_retry import (
+                RECONNECT_REASON,
+                defer_failure,
+                reconnect_required,
+            )
             throttled = throttle_error(exc)
             if throttled:
                 code = "yahoo_rate_limited"
@@ -228,6 +234,13 @@ class Worker:
                     if isinstance(exc, ResultsNotReady) and await defer_results(db, row, exc):
                         pass
                     elif throttled and await defer_refresh(db, row, throttled):
+                        pass
+                    elif (code == "execution_failed" and row.kind in FREE_REFRESH_KINDS
+                          and reconnect_required(exc, row.league_id)):
+                        # Retrying cannot repair a refused credential. Park it
+                        # under its own reason so the page can say "reconnect".
+                        await attention(db, job.id, job.generation, RECONNECT_REASON)
+                    elif code == "execution_failed" and await defer_failure(db, row):
                         pass
                     elif (row.feature == 'analyst'
                           and json.loads(row.payload_json).get('automatic_recap_correction')

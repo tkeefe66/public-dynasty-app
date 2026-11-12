@@ -4,7 +4,7 @@ import {
   SideBetCreateBody, SideBetListResp, SideBetUpdateBody, SideBetView, TradeDetailResp, Year,
 } from "./types";
 import type { ScoringResp } from "./scoring";
-import { refreshErrorMessage } from "./league-status";
+import { refreshErrorMessage, YAHOO_RECONNECT } from "./league-status";
 
 const BASE = typeof window === "undefined"
   ? `${process.env.API_URL || "http://localhost:8000"}/api`
@@ -455,6 +455,8 @@ export interface RefreshEvent {
   total?: number;
   /** A stopped job cannot be retried by resubmitting its saved request. */
   retryable?: boolean;
+  /** The stopped job's saved reason, when one decides the next action. */
+  reason?: string;
 }
 
 export function refreshStream(
@@ -474,8 +476,19 @@ export function refreshStream(
   const error = (reason?: string, state?: string) => {
     if (closed) return;
     const message = refreshErrorMessage(reason, state);
-    onEvent({ stage: "error", message, ...(state ? { retryable: false } : {}) });
+    onEvent({ stage: "error", message, ...(state ? { retryable: false } : {}), ...(reason === YAHOO_RECONNECT ? { reason } : {}) });
     close();
+  };
+  // A refused submission is not a stopped job. Yahoo's own refusal says what
+  // to do next; replacing it with the generic text hid the one useful action.
+  const failed = (err: unknown) => {
+    if (err instanceof ApiError && err.status === 409 && /yahoo/i.test(err.message)) {
+      if (closed) return;
+      onEvent({ stage: "error", message: err.message, reason: YAHOO_RECONNECT });
+      close();
+      return;
+    }
+    error();
   };
   const observe = async (job: RefreshJob): Promise<void> => {
     if (closed) return;
@@ -519,7 +532,7 @@ export function refreshStream(
       body: JSON.stringify({ idempotency_key: options.idempotencyKey ?? crypto.randomUUID() }),
       signal: controller.signal,
     });
-  void request.then(observe).catch(() => error());
+  void request.then(observe).catch(failed);
   return { close };
 }
 

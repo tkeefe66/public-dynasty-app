@@ -111,3 +111,21 @@ def test_explicit_year_and_existing_api_default_survive_in_season(client, tmp_pa
     assert resp.status_code == 200
     assert resp.json()["selected_year"] == selected
     assert resp.json()["total_trades"] == trade_count
+
+
+def test_an_old_build_is_served_and_marked_stale(client, tmp_path):
+    # Mutation: expiring the read by age turns one failed refresh into a 409
+    # even though the last good build is on disk.
+    import os
+    import time
+
+    _seed_entry(tmp_path)
+    with patch("app.routes.league._cache_dir", return_value=tmp_path):
+        fresh = client.get("/api/league/L_current").json()
+        old = time.time() - 9 * 24 * 3600
+        os.utime(tmp_path / "chain_L_current.json", (old, old))
+        resp = client.get("/api/league/L_current")
+    assert fresh["stale"] is False and fresh["built_at"] > 0
+    assert resp.status_code == 200
+    assert resp.json()["stale"] is True
+    assert abs(resp.json()["built_at"] - old) < 2

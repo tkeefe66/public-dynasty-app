@@ -240,6 +240,11 @@ class LeagueCapabilitiesResp(BaseModel):
 
 
 class DashboardResp(BaseModel):
+    # When the served build was written (epoch seconds) and whether it is past
+    # the freshness window. A stale build is still served: the refresh that
+    # should have replaced it stopped, and dated figures beat a dead page.
+    built_at: float | None = None
+    stale: bool = False
     unverified_season_owners: list[OwnerRef] = Field(default_factory=list)
     rating_scope: RatingScope | None = None
     league: LeagueSummary

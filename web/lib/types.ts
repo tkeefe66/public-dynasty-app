@@ -223,6 +223,9 @@ export interface RatingScope {
 }
 
 export interface DashboardResp {
+  /** Epoch seconds the served build was written; `stale` once past the freshness window. */
+  built_at?: number | null;
+  stale?: boolean;
   unverified_season_owners?: OwnerRef[];
   rating_scope?: RatingScope | null;
   league: LeagueSummary;
