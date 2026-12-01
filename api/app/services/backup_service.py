@@ -1,5 +1,12 @@
 """Daily backup of both state stores to Cloudflare R2.
 
+Each run executes in its own short-lived interpreter (``python -m
+app.run_backup``, started by ``backup_loop``) and streams the database dump to
+a temp file. Both are deliberate: the dump grows with the database, and a
+long-lived API process that built it in RAM kept the pages after every run.
+It is a child process and not a separate Railway service because the cache
+volume is half of the backup and a volume mounts on exactly one service.
+
 Postgres is dumped logically through SQLAlchemy reflection rather than
 ``pg_dump``: the schema is five tables of plain scalars, so a binary dump buys
 no fidelity, and going through SQLAlchemy avoids pinning a client to the
@@ -16,6 +23,8 @@ import io
 import json
 import logging
 import os
+import signal
+import sys
 import tarfile
 import tempfile
 from datetime import date, datetime, timedelta, timezone
@@ -58,8 +67,14 @@ def _decode(value, coltype):
     return value
 
 
-async def dump_database(session: AsyncSession) -> tuple[bytes, dict[str, int]]:
-    """Gzipped JSONL of every row in every table, plus per-table row counts.
+async def dump_database_to(
+    session: AsyncSession, fileobj
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Write gzipped JSONL of every row in every table to ``fileobj``.
+
+    Returns (row counts, uncompressed JSONL bytes) per table. The byte figure
+    is what shows which table a growing dump is growing in: row counts cannot,
+    because one wide JSON column outweighs ten thousand narrow rows.
 
     Read inside one REPEATABLE READ transaction so the dump is a point-in-time
     snapshot even while the app serves writes. Postgres only: SQLite's
@@ -72,11 +87,14 @@ async def dump_database(session: AsyncSession) -> tuple[bytes, dict[str, int]]:
         )
 
     counts: dict[str, int] = {}
-    buf = io.BytesIO()
-    # mtime=0 keeps the bytes deterministic for a given row set.
-    with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz:
+    sizes: dict[str, int] = {}
+    # mtime=0 and an empty filename keep the bytes deterministic for a given
+    # row set whether the target is a real file or a buffer (GzipFile would
+    # otherwise embed the temp file's name in the header).
+    with gzip.GzipFile(filename="", fileobj=fileobj, mode="wb", mtime=0) as gz:
         for table in Base.metadata.sorted_tables:
             n = 0
+            size = 0
             # Streamed, not materialized: page_events grows without bound and
             # this runs in-process with the live API.
             result = await session.stream(select(table))
@@ -86,12 +104,31 @@ async def dump_database(session: AsyncSession) -> tuple[bytes, dict[str, int]]:
                         "table": table.name,
                         "row": {k: _encode(v) for k, v in row.items()},
                     }
-                    gz.write((json.dumps(rec) + "\n").encode())
+                    line = (json.dumps(rec) + "\n").encode()
+                    gz.write(line)
+                    size += len(line)
                     n += 1
             finally:
                 await result.close()
             counts[table.name] = n
+            sizes[table.name] = size
     log.info("backup: dumped %s", counts)
+    log.info(
+        "backup: table bytes (uncompressed, largest first) %s",
+        dict(sorted(sizes.items(), key=lambda kv: -kv[1])),
+    )
+    return counts, sizes
+
+
+async def dump_database(session: AsyncSession) -> tuple[bytes, dict[str, int]]:
+    """The whole dump as one in-memory blob, plus per-table row counts.
+
+    For tests and small tooling only. ``run_backup`` streams to a file with
+    ``dump_database_to`` instead: holding the production dump in RAM is what
+    this module was rewritten to stop doing.
+    """
+    buf = io.BytesIO()
+    counts, _sizes = await dump_database_to(session, buf)
     return buf.getvalue(), counts
 
 
@@ -203,10 +240,30 @@ RUN_PREFIX = "backups"
 RECOVERY_POINT_DAYS = 30  # Existing bucket lifecycle contract; never releases pins by age alone.
 
 
-def snapshot_inventory(blob):
-    """Derive media and authority from the EXACT dump, never a later DB read."""
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _dump_lines(source):
+    """Yield the dump's JSONL lines one at a time from a path or from bytes."""
+    raw = open(source, "rb") if isinstance(source, (str, Path)) else io.BytesIO(source)
+    with raw, gzip.GzipFile(fileobj=raw, mode="rb") as lines:
+        yield from lines
+
+
+def snapshot_inventory(source):
+    """Derive media and authority from the EXACT dump, never a later DB read.
+
+    ``source`` is the dump file's path, or its bytes. Read one line at a time:
+    decompressing the whole dump and splitting it held two full uncompressed
+    copies in memory at once.
+    """
     objects, authority = {}, {'share_decisions':[], 'publications':[], 'publication_epochs':[], 'execution_epochs':[]}
-    for line in gzip.decompress(blob).splitlines():
+    for line in _dump_lines(source):
         item = json.loads(line)
         row, table = item['row'], item['table']
         if table == 'recap_assets':
@@ -342,13 +399,16 @@ async def run_backup(
 
 
 async def _upload_snapshot(run_id, prefix, now, cache_dir, settings, _put_bytes, _put_file, _media_store):
-    async with session_scope() as db:
-        blob, table_counts = await dump_database(db)
-        revision = await alembic_revision(db)
-    objects, authority = snapshot_inventory(blob)
-    await pin_snapshot(run_id, objects, authority)
-
     with tempfile.TemporaryDirectory() as td:
+        dump_path = Path(td) / "postgres.jsonl.gz"
+        async with session_scope() as db:
+            with open(dump_path, "wb") as dump_file:
+                table_counts, table_bytes = await dump_database_to(db, dump_file)
+            revision = await alembic_revision(db)
+        objects, authority = await asyncio.to_thread(snapshot_inventory, dump_path)
+        await pin_snapshot(run_id, objects, authority)
+        database_sha256 = await asyncio.to_thread(_sha256_file, dump_path)
+
         tar_path = Path(td) / "cache.tar.gz"
         members, tar_bytes = await asyncio.to_thread(
             archive_cache, Path(cache_dir), tar_path
@@ -363,7 +423,7 @@ async def _upload_snapshot(run_id, prefix, now, cache_dir, settings, _put_bytes,
             settings.r2_secret_access_key,
         )
 
-        await _put_bytes(*creds, f"{prefix}/postgres.jsonl.gz", blob)
+        await _put_file(*creds, f"{prefix}/postgres.jsonl.gz", dump_path)
         await _put_file(*creds, f"{prefix}/cache.tar.gz", tar_path)
         if objects:
             from app.services.recap_video.storage import configured_store
@@ -384,7 +444,7 @@ async def _upload_snapshot(run_id, prefix, now, cache_dir, settings, _put_bytes,
             git_sha=git_sha(),
         )
         manifest.update(media_objects=objects, authority=authority,
-            database_sha256=hashlib.sha256(blob).hexdigest(),
+            database_sha256=database_sha256, table_bytes=table_bytes,
             expires_at=int(now.timestamp())+RECOVERY_POINT_DAYS*86400)
         # LAST: the manifest is this run's commit marker.
         await require_upload_owner(run_id)
@@ -416,6 +476,45 @@ async def record_status(
         log.exception("backup: could not record status")
 
 
+CHILD_MODULE = "app.run_backup"
+# How long a cancelled backup gets to mark its recovery point failed before
+# it is killed. Shorter than uvicorn's 30-second graceful shutdown.
+CHILD_STOP_SECONDS = 20
+
+
+async def run_backup_isolated(*, cache_dir: Path, settings=None, _command=None) -> dict:
+    """Run one backup in a child interpreter and return ``{"run_id": ...}``.
+
+    Everything the run allocates is returned to the OS when the child exits,
+    whatever the allocator would have kept. The child inherits the API's
+    environment, so it resolves the same settings; its logs go to the same
+    stream. Raises on any non-zero exit, which the scheduler records.
+    """
+    command = _command or [sys.executable, "-m", CHILD_MODULE, "--cache-dir", str(cache_dir)]
+    proc = await asyncio.create_subprocess_exec(*command, stdout=asyncio.subprocess.PIPE)
+    try:
+        out, _ = await proc.communicate()
+    except asyncio.CancelledError:
+        # API shutdown mid-run. SIGTERM lets the child mark its recovery
+        # point failed (see app/run_backup.py) instead of leaving it stuck.
+        if proc.returncode is None:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=CHILD_STOP_SECONDS)
+            except (TimeoutError, asyncio.CancelledError):
+                proc.kill()
+        raise
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"backup process exited with status {proc.returncode}; see the API logs"
+        )
+    lines = out.decode().strip().splitlines()
+    try:
+        return json.loads(lines[-1])
+    except (IndexError, ValueError) as exc:
+        raise RuntimeError("backup process reported no run id") from exc
+
+
 MARKER_NAME = "backup_last_run"
 
 
@@ -439,7 +538,7 @@ async def backup_loop(
     cache_dir: Path,
     *,
     settings=None,
-    _run=run_backup,
+    _run=run_backup_isolated,
     _sleep=asyncio.sleep,
     _now=_utcnow,
     _record=record_status,
