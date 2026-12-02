@@ -171,6 +171,11 @@ class Worker:
                 await finish(db, job.id, job.generation)
         finally:
             await client.close()
+            # A refresh leaves most of its working memory free but still held by
+            # this process, which is billed for it until the next deploy. Give
+            # back what can be given back, whether the job succeeded or not.
+            from app.services.memory import release_freed_memory
+            release_freed_memory(f"{job.kind} {job.league_id}")
 
     async def tick(self):
         await self.gateway.reconcile_receipts()
