@@ -107,6 +107,7 @@ class GenerationOperation(Base):
     lease_until: Mapped[int] = mapped_column(BigInteger, default=0)
     next_attempt_at: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
     retry_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    failure_fingerprint: Mapped[str] = mapped_column(String, default="", server_default="")
     calls: Mapped[int] = mapped_column(Integer, default=0)
     max_calls: Mapped[int] = mapped_column(Integer, default=0)
     expected_artifact: Mapped[str] = mapped_column(String, default="")
@@ -180,6 +181,23 @@ class GenerationOutbox(Base):
     delivered: Mapped[bool] = mapped_column(Boolean, default=False)
     error: Mapped[str] = mapped_column(String, default="")
     created_at: Mapped[int] = mapped_column(BigInteger, default=stamp)
+
+
+class GenerationFailure(Base):
+    """One row per distinct way work fails, with how often repairing it helped."""
+    __tablename__ = "generation_failures"
+    fingerprint: Mapped[str] = mapped_column(String, primary_key=True)
+    kind: Mapped[str] = mapped_column(String, default="", server_default="")
+    feature: Mapped[str] = mapped_column(String, default="", server_default="")
+    code: Mapped[str] = mapped_column(String, default="", server_default="")
+    error_class: Mapped[str] = mapped_column(String, default="", server_default="")
+    sample: Mapped[str] = mapped_column(String, default="", server_default="")
+    count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    repairs_tried: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    repairs_worked: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    last_operation_id: Mapped[str] = mapped_column(String, default="", server_default="")
+    first_seen: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+    last_seen: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
 
 
 class GenerationAudit(Base):

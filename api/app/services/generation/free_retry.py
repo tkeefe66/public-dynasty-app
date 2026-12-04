@@ -53,6 +53,8 @@ async def defer_free_failure(db, job, code: str, error: BaseException | None = N
     job.progress_json = dump({"stage": "retrying", "retry_at": job.next_attempt_at,
         "attempts": job.retry_count, "last_error": detail,
         "message": f"The last attempt stopped. It retries automatically after {retry_time}."})
+    from app.services.generation.failure_ledger import repair_started
+    await repair_started(db, job)
     audit(db, job.actor_id or "scheduler", "refresh_retry_scheduled", job.id, code,
           after={"next_attempt_at": job.next_attempt_at, "retry_count": job.retry_count})
     log.warning("free refresh will retry operation=%s kind=%s league=%s attempt=%s next_attempt_at=%s",

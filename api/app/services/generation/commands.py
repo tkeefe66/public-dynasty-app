@@ -204,6 +204,8 @@ async def finish(db, operation_id, generation, *, now=None, progress=None):
     job.active_key = None
     job.updated_at = stamp() if now is None else now
     job.progress_json = dump(progress or {"stage": "done"})
+    from app.services.generation.failure_ledger import work_finished
+    await work_finished(db, job)
     from app.services.generation.recap_budget import release_unsubmitted
     await release_unsubmitted(db, job.id, "operation_completed")
     return job

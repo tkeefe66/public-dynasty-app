@@ -25,7 +25,7 @@ def add(maker, ident, state, reason, **extra):
         async with maker.begin() as db:
             db.add(GenerationOperation(**{"id": ident, "kind": "generation", "league_id": "synthetic",
                 "series_id": "series", "feature": "gm_rating_blurb", "subject": ident, "state": state,
-                "reason": reason, "max_calls": 2, "generation": 1, **extra}))
+                "reason": reason, "max_calls": 2, "generation": 1, "actor_id": "owner", **extra}))
     asyncio.run(run())
 
 
@@ -119,7 +119,7 @@ def test_resumes_trickle_so_one_bad_feature_cannot_burn_every_job(repair_db):  #
 
 def test_a_free_import_paused_by_a_deploy_resumes(repair_db):  # noqa: F811
     add(repair_db, "import", "held", "worker_shutdown", kind="refresh", feature="", subject="",
-        max_calls=0, actor_id="owner")
+        max_calls=0)
     result = run_sweep(repair_db)
     row = job(repair_db, "import")
     assert (row.state, result["repaired"], result["owner"]) == ("queued", 1, 0)
@@ -170,3 +170,11 @@ def test_overview_reports_what_is_left_for_the_owner(client, repair_db):  # noqa
     run_sweep(repair_db)
     status = client.get("/api/admin/generation").json()["self_repair"]
     assert status["repaired"] == 1 and status["owner"] >= 1
+
+
+def test_a_job_whose_league_connection_is_gone_is_not_retried(repair_db):  # noqa: F811
+    # Production, first sweep: six Yahoo jobs resumed and stopped again within seconds.
+    add(repair_db, "orphan", "held", "provider_grant_changed", actor_id="someone-removed")
+    result = run_sweep(repair_db)
+    row = job(repair_db, "orphan")
+    assert (row.state, row.retry_count) == ("held", 0) and result["owner"] >= 1
