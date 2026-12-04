@@ -1,0 +1,191 @@
+"""Stopped work repairs itself; a person is asked only when nothing is left to try.
+
+Before this, every stopped or paused job waited for the owner, including the
+ones whose only possible answer was "continue". The worker now sweeps them:
+
+- A paused job continues by itself once nothing blocks it, through the same
+  command the Continue button sends. It keeps its saved progress and its
+  original request allowance, and the gateway rechecks every rule before any
+  request, so this can never buy more than was already approved. Paid jobs get
+  a few spaced attempts; free imports keep trying.
+- Saved writing whose publication failed is published again (no AI request).
+- A stopped attempt whose content is already published is closed.
+- A safety stop tests itself: after a wait it lets one job through. A success
+  clears the stop; a failure closes it again. After the last test it stays
+  closed for the owner.
+
+What still waits for the owner is what only they can decide: new paid
+allowances (replacements), spending limits, unknown provider outcomes, a
+restored database, and anything that has used up its attempts here.
+"""
+import json
+import logging
+from types import SimpleNamespace
+
+from sqlalchemy import select
+
+from app.services.generation.commands import FREE_REFRESH_KINDS, cancel
+from app.services.generation.free_retry import resume_parked, retry_delay
+from app.services.generation.models import GenerationOperation, stamp
+from app.services.generation.store import Conflict, Held, audit, dump, lock_control, resolve_policy
+
+log = logging.getLogger(__name__)
+
+ACTOR = "self-repair"
+INTERVAL = 300
+MAX_PAID_ATTEMPTS = 4
+PAID_DELAYS = (300, 1800, 7200, 21600)
+PROBE_DELAYS = (2 * 3600, 8 * 3600, 24 * 3600)
+PAID_RESUMES_PER_FEATURE = 3
+# These clear when the owner's own switch or a safety stop changes; the jobs
+# behind them are waiting on that, not on a per-job decision.
+GATES = ("writing_paused", "feature_breaker_open", "feature_paused", "manual_only")
+OWNER_ACTIONS = ("replacement", "budget", "episode")
+
+STATUS: dict = {}
+_last_sweep = 0
+
+
+def note_breaker_opened(item: dict, now: int) -> None:
+    """Record when a safety stop closed, so its next test can be timed."""
+    item["opened_at"] = now
+    item.pop("probing", None)
+
+
+def note_breaker_success(item: dict) -> None:
+    """A finished job proves the feature works again; forget earlier tests."""
+    for key in ("opened_at", "probes", "probing"):
+        item.pop(key, None)
+
+
+async def probe_breakers(db, control, now: int) -> list[str]:
+    breakers = json.loads(control.breakers_json)
+    threshold = (await resolve_policy(db))["policy"]["breaker_failures"]
+    probed, changed = [], False
+    for feature, item in breakers.items():
+        if not item.get("open"):
+            continue
+        if "opened_at" not in item:
+            item["opened_at"], changed = now, True
+            continue
+        probes = item.get("probes", 0)
+        if probes >= len(PROBE_DELAYS) or now < item["opened_at"] + PROBE_DELAYS[probes]:
+            continue
+        # One more failure closes it again at once.
+        item.update(open=False, failures=max(0, threshold - 1), probes=probes + 1, probing=True)
+        probed.append(feature)
+        changed = True
+        audit(db, ACTOR, "breaker_probe", "global",
+              f"Testing {feature} after its safety stop (test {probes + 1} of {len(PROBE_DELAYS)})",
+              after={"feature": feature, "probes": probes + 1})
+        log.warning("self-repair testing safety stop feature=%s test=%s", feature, probes + 1)
+    if changed:
+        control.breakers_json = dump(breakers)
+        if probed:
+            control.revision += 1
+    return probed
+
+
+def _due(job, now: int) -> bool:
+    if job.kind in FREE_REFRESH_KINDS:
+        return now >= job.updated_at + retry_delay(job.retry_count + 1)
+    return now >= job.updated_at + PAID_DELAYS[min(job.retry_count, len(PAID_DELAYS) - 1)]
+
+
+async def repair_job(db, job, control, now: int, budget: dict) -> str:
+    """Return repaired, cleared, waiting or owner for one stopped job."""
+    from app.services.generation import administration
+    from app.services.generation.bulk_jobs import blocked_reason
+    from app.services.generation.resolution import resolution
+
+    paid = job.kind not in FREE_REFRESH_KINDS
+    if job.reason == "restore_reapproval_required":
+        return "owner"
+    if not paid and await resume_parked(db, job):
+        return "repaired"
+    guidance = await resolution(db, job)
+    action = guidance["action"]
+    if action in OWNER_ACTIONS:
+        return "owner"
+    if action in ("wait", "related", "none", "settings"):
+        return "waiting"
+    if action == "saved":
+        await cancel(db, job.id, ACTOR, "Content is already published; closing the leftover attempt")
+        return "cleared"
+    exhausted = paid and job.retry_count >= MAX_PAID_ATTEMPTS
+    if action == "retry_publication":
+        if exhausted:
+            return "owner"
+        if not _due(job, now):
+            return "waiting"
+        await administration.retry_projection(db, guidance["outbox_id"], SimpleNamespace(
+            expected_error=guidance["expected_error"],
+            reason="Self-repair: publish the saved writing again; no AI request"), ACTOR)
+        job.retry_count += 1
+        job.updated_at = now
+        return "repaired"
+    block = await blocked_reason(db, job, control)
+    if block in GATES:
+        return "waiting"
+    if block or exhausted:
+        return "owner"
+    if not _due(job, now):
+        return "waiting"
+    if paid:
+        probing = json.loads(control.breakers_json).get(job.feature, {}).get("probing")
+        limit = 1 if probing else PAID_RESUMES_PER_FEATURE
+        queued = await db.scalar(select(GenerationOperation.id).where(
+            GenerationOperation.kind == "generation", GenerationOperation.feature == job.feature,
+            GenerationOperation.state.in_(("queued", "running"))).limit(1))
+        if budget.get(job.feature, 0) >= limit or (probing and queued):
+            return "waiting"
+        budget[job.feature] = budget.get(job.feature, 0) + 1
+    await administration.job_action(db, job.id, SimpleNamespace(action="resume",
+        expected_generation=job.generation, expected_state=job.state,
+        reason="Self-repair: continue within the original allowance"), ACTOR)
+    job.retry_count += 1
+    job.next_attempt_at = 0
+    return "repaired"
+
+
+async def sweep(db, now: int | None = None) -> dict:
+    now = stamp() if now is None else now
+    control = await lock_control(db)
+    probed = await probe_breakers(db, control, now)
+    jobs = (await db.scalars(select(GenerationOperation).where(
+        GenerationOperation.state.in_(("held", "needs_attention")))
+        .order_by(GenerationOperation.created_at).limit(200))).all()
+    counts = {"repaired": 0, "cleared": 0, "waiting": 0, "owner": 0}
+    budget: dict = {}
+    for job in jobs:
+        ident, before = job.id, (job.state, job.reason)
+        try:
+            async with db.begin_nested():
+                outcome = await repair_job(db, job, control, now, budget)
+        except (Held, Conflict, ValueError) as exc:
+            log.info("self-repair left operation=%s for the owner: %s", ident, exc)
+            outcome = "owner"
+        except Exception:
+            log.exception("self-repair could not assess operation=%s", ident)
+            outcome = "owner"
+        counts[outcome] += 1
+        if outcome in ("repaired", "cleared"):
+            log.info("self-repair %s operation=%s kind=%s feature=%s was=%s/%s",
+                     outcome, ident, job.kind, job.feature, *before)
+    result = {**counts, "probed": probed, "checked_at": now}
+    STATUS.clear()
+    STATUS.update(result)
+    if counts["repaired"] or counts["cleared"] or probed:
+        log.info("self-repair sweep %s", result)
+    return result
+
+
+async def maybe_sweep(maker) -> None:
+    """Called every worker cycle; does the work once per INTERVAL."""
+    global _last_sweep
+    now = stamp()
+    if now < _last_sweep + INTERVAL:
+        return
+    _last_sweep = now
+    async with maker.begin() as db:
+        await sweep(db, now)

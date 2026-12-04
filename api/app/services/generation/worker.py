@@ -269,6 +269,8 @@ async def worker_loop(cache_dir, *, stop_event=None):
                     stop_event=stop_event)
     while not stop_event.is_set():
         try:
+            from app.services.generation.self_repair import maybe_sweep
+            await maybe_sweep(worker.maker)
             await admit_automatic(worker.maker)
             if stop_event.is_set():
                 break
