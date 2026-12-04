@@ -231,6 +231,14 @@ class Worker:
                 async with self.maker.begin() as db:
                     await lock_control(db)
                     row = await require_owner(db, job.id, job.generation)
+                    if code not in ("concurrency_busy", "series_concurrency_busy", "provider_cooldown",
+                                    "worker_draining", "results_not_ready", "yahoo_rate_limited"):
+                        from app.services.generation.failure_ledger import record
+                        try:
+                            async with db.begin_nested():
+                                await record(db, row, code, exc)
+                        except Exception:
+                            log.exception("failure could not be recorded operation=%s", job.id)
                     if isinstance(exc, ResultsNotReady) and await defer_results(db, row, exc):
                         pass
                     elif throttled and await defer_refresh(db, row, throttled):

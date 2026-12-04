@@ -101,6 +101,9 @@ async def test_generation_rows_roundtrip_without_receipt_or_artifact_changes(mak
         db.add(GenerationOutbox(key="outbox", kind="artifact", payload_json="{}"))
         db.add(GenerationSubmission(key="submission", request_digest="request", operation_id="job"))
         db.add(GenerationAudit(actor_id="owner", action="audit", target="job", reason="test"))
+        from app.services.generation.models import GenerationFailure
+        db.add(GenerationFailure(fingerprint="failure", kind="generation", feature="analyst",
+            code="execution_failed", count=2, repairs_tried=1))
         db.add(RecapBudgetPolicy(series_id="series", revision=2,
             caps_json=dump(RecapCaps().model_dump()), updated_at=123))
         db.add(RecapBudgetPlan(id="plan", series_id="series", episode_id="episode", plan_key="first", digest="bound"))

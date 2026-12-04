@@ -24,7 +24,8 @@ from types import SimpleNamespace
 
 from sqlalchemy import select
 
-from app.services.generation.commands import FREE_REFRESH_KINDS, cancel
+from app.services.generation import failure_ledger
+from app.services.generation.commands import FREE_REFRESH_KINDS, cancel, require_actor
 from app.services.generation.free_retry import resume_parked, retry_delay
 from app.services.generation.models import GenerationOperation, stamp
 from app.services.generation.store import Conflict, Held, audit, dump, lock_control, resolve_policy
@@ -86,9 +87,11 @@ async def probe_breakers(db, control, now: int) -> list[str]:
     return probed
 
 
-def _due(job, now: int) -> bool:
+def _due(job, now: int, known=None) -> bool:
     if job.kind in FREE_REFRESH_KINDS:
         return now >= job.updated_at + retry_delay(job.retry_count + 1)
+    if known is not None and failure_ledger.reliable(known):
+        return now >= job.updated_at + failure_ledger.RELIABLE_DELAY
     return now >= job.updated_at + PAID_DELAYS[min(job.retry_count, len(PAID_DELAYS) - 1)]
 
 
@@ -129,9 +132,19 @@ async def repair_job(db, job, control, now: int, budget: dict) -> str:
         return "waiting"
     if block or exhausted:
         return "owner"
-    if not _due(job, now):
+    known = await failure_ledger.for_job(db, job)
+    if failure_ledger.hopeless(known, job):
+        # Repairs have never fixed this failure: it is a bug, not bad luck.
+        return "owner"
+    if not _due(job, now, known):
         return "waiting"
     if paid:
+        try:
+            # A lost league connection fails the same way every time; retrying
+            # cannot help until that member reconnects.
+            await require_actor(db, job)
+        except Held:
+            return "owner"
         probing = json.loads(control.breakers_json).get(job.feature, {}).get("probing")
         limit = 1 if probing else PAID_RESUMES_PER_FEATURE
         queued = await db.scalar(select(GenerationOperation.id).where(
@@ -145,6 +158,7 @@ async def repair_job(db, job, control, now: int, budget: dict) -> str:
         reason="Self-repair: continue within the original allowance"), ACTOR)
     job.retry_count += 1
     job.next_attempt_at = 0
+    await failure_ledger.repair_started(db, job)
     return "repaired"
 
 
@@ -172,7 +186,7 @@ async def sweep(db, now: int | None = None) -> dict:
         if outcome in ("repaired", "cleared"):
             log.info("self-repair %s operation=%s kind=%s feature=%s was=%s/%s",
                      outcome, ident, job.kind, job.feature, *before)
-    result = {**counts, "probed": probed, "checked_at": now}
+    result = {**counts, "probed": probed, "checked_at": now, "problems": await failure_ledger.top(db)}
     STATUS.clear()
     STATUS.update(result)
     if counts["repaired"] or counts["cleared"] or probed:

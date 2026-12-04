@@ -398,6 +398,11 @@ def matchup_coverage_findings(text: str, facts, outlook) -> list[str]:
                 missing.append(f"Analyst missing {kind} matchup: {matchup[left]} / {matchup[right]}")
             else:
                 headings.pop(index)
+    if missing:
+        # Headings only, never prose: enough to see how the draft was laid out.
+        found = re.findall(r"^#{1,6}\s+.+$|^\*\*.+\*\*$", text, flags=re.MULTILINE)
+        logger.warning("Analyst matchup coverage missing=%s heading_lines=%s first=%r",
+                    len(missing), len(found), [line[:80] for line in found[:14]])
     return missing
 
 
