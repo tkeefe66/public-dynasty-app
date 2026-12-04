@@ -218,7 +218,7 @@ async def my_leagues(
     cache = ChainCache(cache_dir=_cache_dir())
     out: list[MyLeague] = []
     for m in rows:
-        entry = cache.read(m.league_id)
+        entry = cache.summary(m.league_id)
         name = season = None
         if entry is not None:
             name = (entry.league_name_by_id or {}).get(m.league_id)

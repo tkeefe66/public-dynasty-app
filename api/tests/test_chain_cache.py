@@ -325,3 +325,21 @@ def test_malformed_saved_threshold_rules_require_rebuild(cache, league):
     entry.chain = [league]
     cache.write("L1", entry)
     assert cache.read("L1") is None
+
+
+def test_summary_reads_the_file_once_until_it_changes(cache, monkeypatch):
+    # Mutation: call read() every time and each list page parses every league's whole file.
+    from app.services import chain_cache
+    cache.write("L1", _make_entry())
+    calls = []
+    real = chain_cache.ChainCache.read
+    monkeypatch.setattr(chain_cache.ChainCache, "read",
+                        lambda self, *a, **k: calls.append(1) or real(self, *a, **k))
+    first = cache.summary("L1")
+    assert cache.summary("L1") is first and len(calls) == 1
+    assert (first.league_name_by_id, first.league_season_by_id) == ({"L1": "Test League"}, {"L1": 2025})
+    renamed = _make_entry()
+    renamed.league_name_by_id = {"L1": "Renamed League"}
+    cache.write("L1", renamed)
+    assert cache.summary("L1").league_name_by_id == {"L1": "Renamed League"}
+    assert cache.summary("missing") is None

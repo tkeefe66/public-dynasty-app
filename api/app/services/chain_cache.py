@@ -192,6 +192,16 @@ class ChainCacheEntry:
     generation_inputs: list[dict] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class ChainSummary:
+    league_name_by_id: dict
+    league_season_by_id: dict
+    capabilities: dict
+
+
+_SUMMARIES: dict = {}
+
+
 class ChainCache:
     """Single-blob cache for one league chain's full graded state."""
 
@@ -258,6 +268,35 @@ class ChainCache:
         known = {f.name for f in fields(ChainCacheEntry)}
         raw = {k: v for k, v in raw.items() if k in known}
         return ChainCacheEntry(**raw)
+
+    def summary(
+        self, league_id: str, max_age_seconds: int = DEFAULT_TTL,
+    ) -> "ChainSummary | None":
+        """The few facts a league LIST needs, without parsing the whole file.
+
+        A list page asked `read` for every league and threw away everything but
+        a name, a season and a format; each call parsed several megabytes while
+        the server could do nothing else. The first call per saved file still
+        goes through `read`, so every validity rule applies; later calls reuse
+        the result until the file changes.
+        """
+        path = self._path(league_id)
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        if time.time() - stat.st_mtime > max_age_seconds:
+            return None
+        key = (str(path), stat.st_mtime_ns, stat.st_size)
+        if key not in _SUMMARIES:
+            entry = self.read(league_id, max_age_seconds)
+            for stale in [k for k in _SUMMARIES if k[0] == key[0]]:
+                del _SUMMARIES[stale]
+            _SUMMARIES[key] = None if entry is None else ChainSummary(
+                league_name_by_id=dict(entry.league_name_by_id or {}),
+                league_season_by_id=dict(entry.league_season_by_id or {}),
+                capabilities=dict(entry.capabilities or {}))
+        return _SUMMARIES[key]
 
     def write(self, league_id: str, entry: ChainCacheEntry) -> None:
         write_json_atomic(self._path(league_id), asdict(entry))

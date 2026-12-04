@@ -177,7 +177,7 @@ async def leagues(
     cache = ChainCache(cache_dir=_cache_dir())
     out: list[AdminLeague] = []
     for league_id, count, stored_name in rows:
-        entry = cache.read(league_id)
+        entry = cache.summary(league_id)
         cache_name = (entry.league_name_by_id or {}).get(league_id) if entry else None
         out.append(
             AdminLeague(
@@ -218,7 +218,7 @@ async def users_list(
 
     def _resolve_name(league_id: str, stored: str | None) -> str | None:
         if league_id not in name_by_league:
-            entry = cache.read(league_id)
+            entry = cache.summary(league_id)
             name_by_league[league_id] = (
                 (entry.league_name_by_id or {}).get(league_id) if entry else None
             )
@@ -320,7 +320,7 @@ async def telemetry_user_activity(
         if not lid:
             return None
         if lid not in name_cache:
-            entry = cache.read(lid)
+            entry = cache.summary(lid)
             cache_name = (entry.league_name_by_id or {}).get(lid) if entry else None
             name_cache[lid] = cache_name or membership_names.get(lid)
         return name_cache[lid]
