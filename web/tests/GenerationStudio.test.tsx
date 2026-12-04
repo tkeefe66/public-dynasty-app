@@ -150,7 +150,7 @@ it('leads Admin with one plain status screen and keeps every control one click a
   const needs = await screen.findByRole('list', { name: 'Needs you' });
   expect(within(needs).getAllByRole('listitem')).toHaveLength(3);
   expect(within(needs).getByText('47 jobs are waiting on you')).toBeVisible();
-  expect(within(needs).getByText('15 stopped and 32 paused, across all leagues. Data refreshes retry by themselves and are not counted here.')).toBeVisible();
+  expect(within(needs).getByText('15 stopped and 32 paused, across all leagues.')).toBeVisible();
   expect(screen.getByText('$29.1826')).toBeVisible();
   expect(screen.queryByRole('navigation', { name: 'AI writing views' })).not.toBeInTheDocument();
   expect(screen.queryByRole('heading', { name: 'Content studio' })).not.toBeInTheDocument();
@@ -164,6 +164,18 @@ it('leads Admin with one plain status screen and keeps every control one click a
   expect(await screen.findByRole('heading', { name: 'Needs your review' })).toBeVisible();
   fireEvent.click(screen.getByRole('button', { name: 'Hide all controls' }));
   expect(screen.queryByRole('navigation', { name: 'AI writing views' })).not.toBeInTheDocument();
+});
+
+it('counts only what self-repair could not fix as waiting on the owner', async () => {
+  // Mutation: count every stopped job again, including the ones retrying by themselves.
+  request.mockImplementation(async (path = '') => {
+    if (!path) return { control: { hold: '', provider_hold: '', breakers_json: '{}', revision: 7 }, effective, jobs: { needs_attention: 15, held: 32 }, self_repair: { repaired: 3, cleared: 1, waiting: 40, owner: 3, checked_at: 1 }, known_cost_microusd: 0, unknown_cost_attempts: 0 };
+    return { records: [], next_offset: null };
+  });
+  render(<AdminWorkspace counts={{ leagues: 2, users: 1 }} backup={null} leagues={<p>League report</p>} users={<p>User report</p>} budget={<p>App-wide spending</p>} />);
+  const needs = await screen.findByRole('list', { name: 'Needs you' });
+  expect(within(needs).getByText('3 jobs are waiting on you')).toBeVisible();
+  expect(screen.getByText('44 jobs are retrying or waiting by themselves. Nothing to do.')).toBeVisible();
 });
 
 it('says so plainly when nothing needs the owner', async () => {

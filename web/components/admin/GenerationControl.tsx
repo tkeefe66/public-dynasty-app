@@ -100,7 +100,12 @@ export function GenerationControl({ adminSection, onOpenBudget, onBusyChange, bu
   const statusOnly = simple && adminSection !== 'budget';
   const openStops = (Object.keys(FEATURE_LABELS) as GenerationFeature[]).filter(f => breakers[f]?.open);
   const blockedProviders = (overview?.providers || []).filter(provider => provider.hold || provider.cooldown_until > Date.now() / 1000);
-  const waiting = (overview?.jobs.needs_attention || 0) + (overview?.jobs.held || 0);
+  const stoppedJobs = (overview?.jobs.needs_attention || 0) + (overview?.jobs.held || 0);
+  // The worker sorts stopped work every few minutes: most of it retries by
+  // itself, and only what it could not fix is left for the owner.
+  const repair = overview?.self_repair?.checked_at ? overview.self_repair : null;
+  const waiting = repair ? repair.owner || 0 : stoppedJobs;
+  const fixing = repair ? Math.max(0, stoppedJobs - waiting) : 0;
   const reviewRows = [...stopped.records, ...held.records].filter((row, index, all) => all.findIndex(r => r.id === row.id) === index);
   function openRecapBudget(seriesId: string, episodeId?: string) {
     setBudgetSeriesId(seriesId); setBudgetEpisodeId(episodeId); setBudgetRequestId(value => value + 1); openSpending(true);
@@ -148,13 +153,14 @@ export function GenerationControl({ adminSection, onOpenBudget, onBusyChange, bu
           {overview.emergency_paused && <li><div><strong>The deployment safety switch is on</strong><p>Turn off the emergency pause in Railway. Nothing here can override it.</p></div></li>}
           {globallyPaused && overview.effective.blocked_by.map(reason => <li key={reason}><div><strong>{pauseReasons[reason] || `Writing is blocked: ${readable(reason)}.`}</strong><p>Paid writing stays off until this is cleared.</p></div><button className={secondary} disabled={busy} onClick={() => openAdvanced('recovery')}>Open recovery</button></li>)}
           {blockedProviders.map(provider => <li key={provider.provider + ':' + provider.account_key}><div><strong>{provider.provider} is blocked</strong><p>{provider.hold ? readable(provider.hold) : 'Rate limited'}. Writing that needs it waits.</p></div><button className={secondary} disabled={busy} onClick={() => openAdvanced('recovery')}>Open recovery</button></li>)}
-          {openStops.map(f => <li key={f}><div><strong>{FEATURE_LABELS[f]} stopped itself</strong><p>It failed several times in a row, so its paid writing switched off. Restart it once the cause is fixed.</p>
+          {openStops.map(f => <li key={f}><div><strong>{FEATURE_LABELS[f]} stopped itself</strong><p>It failed several times in a row, so its paid writing switched off. It tests itself with one job after a wait, up to three times. Restart it to skip the wait.</p>
             {resetting === f && <ActionForm title={`Restart ${FEATURE_LABELS[f]}`} description="This turns paid writing back on for this feature. If it keeps failing, it stops itself again." submitLabel={`Restart ${FEATURE_LABELS[f]}`} defaultReason="Restarted from the status screen" busy={blocked} onCancel={() => setResetting('')} onSubmit={reason => run(() => generationRequest('/control', { action: 'reset_breaker', feature: f, expected_revision: overview.control.revision, reason, workers_stopped: false }), `${FEATURE_LABELS[f]} restarted.`)} />}</div>
             {resetting !== f && <button className={secondary} disabled={blocked} onClick={() => setResetting(f)}>Restart</button>}</li>)}
-          {waiting > 0 && <li><div><strong>{waiting} jobs are waiting on you</strong><p>{overview.jobs.needs_attention || 0} stopped and {overview.jobs.held || 0} paused, across all leagues. Data refreshes retry by themselves and are not counted here.</p></div><button className={secondary} disabled={busy} onClick={() => openAdvanced('content')}>Review</button></li>}
+          {waiting > 0 && <li><div><strong>{waiting === 1 ? '1 job is' : `${waiting} jobs are`} waiting on you</strong><p>{repair ? 'The app could not fix these by itself. They need a spending decision or a closer look.' : `${overview.jobs.needs_attention || 0} stopped and ${overview.jobs.held || 0} paused, across all leagues.`}</p></div><button className={secondary} disabled={busy} onClick={() => openAdvanced('content')}>Review</button></li>}
           {overview.unknown_cost_attempts > 0 && <li><div><strong>{overview.unknown_cost_attempts === 1 ? '1 request has' : `${overview.unknown_cost_attempts} requests have`} an unknown cost</strong><p>The provider never confirmed the cost, so spend may be understated.</p></div><button className={secondary} disabled={busy} onClick={() => openAdvanced('recovery')}>Open recovery</button></li>}
           {!overview.emergency_paused && !(globallyPaused && overview.effective.blocked_by.length) && !blockedProviders.length && !openStops.length && !waiting && !overview.unknown_cost_attempts && <li><div><strong>Nothing needs you</strong><p>Writing and data refreshes are running normally.</p></div></li>}
         </ul>
+        {fixing > 0 && <p className={styles.spend}>{fixing === 1 ? '1 job is' : `${fixing} jobs are`} retrying or waiting by themselves. Nothing to do.</p>}
         <p className={styles.spend}>Tracked AI spend <button disabled={busy} onClick={() => openSpending()}><strong className="font-mono">{money(overview.known_cost_microusd)}</strong></button></p>
         {action === 'pause' && <ActionForm title="Pause all AI writing" description="Block new paid requests across every league. Requests already sent may still finish and incur charges. Data refreshes continue separately." submitLabel="Confirm pause" busy={blocked} onCancel={() => setAction('')} onSubmit={reason => run(() => generationRequest('/control', { action: 'pause', feature: '', expected_revision: overview.control.revision, reason, workers_stopped: false }), 'AI writing paused across all leagues.')} />}
         <button className={styles.more} aria-expanded={advanced} aria-controls="generation-all-controls" disabled={busy} onClick={() => setAdvanced(open => !open)}>{advanced ? 'Hide all controls' : 'Show all controls'}</button>

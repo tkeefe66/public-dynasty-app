@@ -44,6 +44,7 @@ export interface GenerationOverview {
   control: ControlState;
   effective: EffectivePolicy;
   jobs: Record<string, number>;
+  self_repair?: { repaired?: number; cleared?: number; waiting?: number; owner?: number; checked_at?: number };
   known_cost_microusd: number;
   unknown_cost_attempts: number;
   execution_epoch_configured: boolean;

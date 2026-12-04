@@ -346,6 +346,10 @@ async def attention(db, operation_id, generation, code):
         item = breakers.setdefault(job.feature, {"failures": 0, "open": False})
         item["failures"] += 1
         settings = await resolve_policy(db, job.series_id)
+        was_open = item["open"]
         item["open"] = item["open"] or item["failures"] >= settings["policy"]["breaker_failures"]
+        if item["open"] and not was_open:
+            from app.services.generation.self_repair import note_breaker_opened
+            note_breaker_opened(item, job.updated_at)
         control.breakers_json = dump(breakers)
     return job

@@ -161,6 +161,8 @@ async def save_artifact(db, operation_id, generation, validated):
     breaker = breakers.setdefault(job.feature, {"failures": 0, "open": False})
     if not breaker["open"]:
         breaker["failures"] = 0
+        from app.services.generation.self_repair import note_breaker_success
+        note_breaker_success(breaker)
     control.breakers_json = dump(breakers)
     await finish(db, job.id, generation)
     return row
