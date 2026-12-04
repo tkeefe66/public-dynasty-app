@@ -6,6 +6,7 @@ import logging
 from datetime import datetime, timezone
 from decimal import Decimal
 
+import httpx
 from sqlalchemy import select
 
 from app.services.analyst_store import AnalystStore
@@ -16,7 +17,7 @@ from app.services.name_override_store import NameOverrideStore
 from app.services.recap_video.contracts import EpisodeKey
 from app.services.recap_video.periods import build_participants, period_release, scoring_period
 from app.services.recap_video import readiness
-from sleeper_dynasty.api.nfl_inventory import fetch_inventory
+from sleeper_dynasty.api.nfl_inventory import fetch_inventory, week_evidence
 from sleeper_dynasty.api.nfl_schedule import fetch_week_evidence
 from sleeper_dynasty.api.yahoo import YahooRateLimitError
 
@@ -101,6 +102,28 @@ async def _persist_inventory(db, inventory, now):
     return inventory["version"]
 
 
+async def stored_inventory(db, season: int):
+    """The newest inventory already qualified for this season, with its version."""
+    row = await db.scalar(select(RecapScheduleInventory).where(
+        RecapScheduleInventory.season == season).order_by(RecapScheduleInventory.qualified_at.desc()).limit(1))
+    return (json.loads(row.inventory_json), row.version) if row else None
+
+
+async def _settled_games(db, episode_id) -> dict:
+    """Games this episode already recorded as final, exactly as first recorded.
+
+    A final is a fact. Keeping its first record stops a change of source (or of
+    one provider's label for the same final) reading as changed recap facts.
+    """
+    old = await db.scalar(select(RecapObservation).where(
+        RecapObservation.episode_id == episode_id, RecapObservation.snapshot_json.contains('"STATUS_FINAL'))
+        .order_by(RecapObservation.observed_at.desc()).limit(1))
+    if not old:
+        return {}
+    return {g["event_id"]: g for g in json.loads(old.snapshot_json).get("observed_games") or []
+            if g.get("completed") is True}
+
+
 async def collect_recap(client, league_id, cache_dir, fence, now: int, *, force=False) -> bool:
     """Invalidation also covers malformed source shapes and unexpected errors."""
     try:
@@ -139,6 +162,7 @@ async def _collect_recap(client, league_id, cache_dir, fence, now: int, *, force
             RecapEpisode.league_id == league_id, RecapEpisode.season == season.season,
             RecapEpisode.lifecycle != "complete"))).all())
         due = [r for r in existing if force or r.next_observation_at <= now]
+    episode_ids = {r.period_id: r.episode_id for r in existing}
     sources = {}
     async def fetch(name, path):
         try:
@@ -195,9 +219,19 @@ async def _collect_recap(client, league_id, cache_dir, fence, now: int, *, force
         async with fence() as db:
             inventory_version = await _persist_inventory(db, inventory, now)
     except Exception as exc:
-        errors.append("schedule_inventory_unqualified:" + type(exc).__name__)
-        log.exception("Recap schedule qualification failed league=%s; retry source collection", league_id)
-        inventory = None
+        stored = None
+        if isinstance(exc, httpx.HTTPError):
+            # Unreachable is not disagreement: keep the inventory already qualified.
+            async with fence() as db:
+                stored = await stored_inventory(db, season.season)
+        if stored:
+            inventory, inventory_version = stored
+            log.warning("Recap schedule source unreachable league=%s (%s); using stored inventory revision=%s",
+                        league_id, type(exc).__name__, inventory.get("revision", "")[:12])
+        else:
+            errors.append("schedule_inventory_unqualified:" + type(exc).__name__)
+            log.exception("Recap schedule qualification failed league=%s; retry source collection", league_id)
+            inventory = None
     if not periods:
         if errors:
             raise RuntimeError("recap_collection_failed: " + "; ".join(errors))
@@ -217,6 +251,7 @@ async def _collect_recap(client, league_id, cache_dir, fence, now: int, *, force
         period.setdefault('provider', settings.get('recap_provider'))
         period["roster_positions"] = (league or {}).get("roster_positions")
         scores, observed, period_errors = {}, [], list(errors)
+        settled = None
         period_sources = dict(sources)
         expected = [g for g in (inventory or {}).get("games", []) if g["week"] in period["nfl_weeks"]]
         for week in period["nfl_weeks"]:
@@ -227,10 +262,17 @@ async def _collect_recap(client, league_id, cache_dir, fence, now: int, *, force
             else:
                 period_errors.append(f"matchups:{week}:unavailable")
             try:
-                evidence = await fetch_week_evidence(season.season, week)
+                evidence = await week_evidence(fetch_week_evidence, season.season, week, inventory)
                 period_sources[f"scoreboard:{week}"] = evidence
                 by_id = {g["event_id"]: g for g in expected if g["week"] == week}
+                if settled is None and episode_ids.get(period["period_id"]) and (evidence.get("fallback") or any(
+                        g.get("completed") is True and g.get("status") != "STATUS_FINAL" for g in evidence["games"])):
+                    async with fence() as db:
+                        settled = await _settled_games(db, episode_ids[period["period_id"]])
                 for game in evidence["games"]:
+                    first = (settled or {}).get(game["event_id"])
+                    if first and game.get("completed") is True:
+                        game = {**game, **first}
                     original = by_id.get(game["event_id"])
                     if original and any(game.get(k) != original.get(k) for k in ("home", "away", "kickoff")):
                         period_errors.append("schedule_identity_conflict")

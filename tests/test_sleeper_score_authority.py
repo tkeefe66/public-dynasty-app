@@ -7,6 +7,10 @@ import pytest
 from sleeper_dynasty.api.score_authority import reconcile_scores, ScoreConflict
 
 
+async def _note(calls, request):
+    calls.append(request.url.path)
+
+
 def evidence():
     league = {"settings": {"last_scored_leg": 1, "playoff_week_start": 15}}
     rows = [{"roster_id": 1, "matchup_id": 1, "points": "133.66", "custom_points": None,
@@ -154,8 +158,14 @@ async def test_unknown_conflict_invalidates_recap_source_without_baseline(tmp_pa
     c._client = httpx.AsyncClient(transport=httpx.MockTransport(route), base_url="https://api.sleeper.app/v1")
     try:
         assert (await c.get_recap_source("/league/10001/matchups/1"))["error"] == "score_source_conflict"
-        with pytest.raises(ScoreConflict):
-            await c.get_raw_matchups("10001", 1)
+        # League data keeps flowing on Sleeper's current numbers; only recap
+        # evidence is held. One unreconciled week froze a whole league for days.
+        calls = []
+        c._client.event_hooks["request"].append(lambda request: _note(calls, request))
+        assert (await c.get_raw_matchups("10001", 1))[0]["points"] == "132.66"
+        assert (await c.get_recap_source("/league/10001/matchups/1"))["error"] == "score_source_conflict"
+        # The settled conflict is not re-derived by re-downloading the season.
+        assert [p for p in calls if p.endswith("/rosters")] == []
         # Conflicting completed results must not block upcoming/postseason reads.
         assert (await c.get_raw_matchups("10001", 2))[0]["points"] == "132.66"
         assert (await c.get_raw_matchups("10001", 15))[0]["points"] == "132.66"

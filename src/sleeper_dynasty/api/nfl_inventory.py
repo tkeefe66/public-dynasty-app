@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import logging
+import time
 from collections import Counter
 from datetime import datetime
 
@@ -107,3 +108,68 @@ async def fetch_inventory(season: int) -> dict:
             response.raise_for_status()
             secondary.append(response.content)
     return qualify_inventory(primary.content, secondary, season)
+
+
+# --- When the second source is unreachable -------------------------------
+# ESPN began refusing this server outright (403 on every call from
+# 2026-12-02). The season inventory is already qualified and stored, and the
+# nflverse file above carries final scores, so a transport failure falls back
+# to it instead of stopping every league. A reachable ESPN that DISAGREES is
+# still a conflict and never falls back.
+RESULTS_TTL = 600
+FINAL_AFTER = 3 * 3600  # a score this soon after kickoff is not a final
+_results = {"at": 0.0, "body": b"", "stamp": ""}
+
+
+async def _schedule_csv() -> tuple[bytes, str]:
+    if _results["body"] and time.monotonic() - _results["at"] < RESULTS_TTL:
+        return _results["body"], _results["stamp"]
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        response = await client.get(SCHEDULE_URL)
+        response.raise_for_status()
+    _results.update(at=time.monotonic(), body=response.content, stamp=response.headers.get("date", ""))
+    return _results["body"], _results["stamp"]
+
+
+def results_evidence(source: bytes, season: int, week: int, inventory_games: list[dict], now: float) -> dict:
+    """One week's completion evidence from nflverse, in the scoreboard's shape.
+
+    Identities and kickoffs come from the qualified inventory, so the only new
+    fact read here is whether each game has a final score. Any mismatch between
+    the file and the inventory raises rather than guessing.
+    """
+    expected = [g for g in inventory_games if g["week"] == week]
+    reader = csv.DictReader(io.StringIO(source.decode("utf-8")))
+    rows = [r for r in reader if r.get("season") == str(season) and r.get("game_type") == "REG"
+            and r.get("week") == str(week)]
+    by_id = {r["espn"]: r for r in rows}
+    if not expected or len(by_id) != len(rows) or set(by_id) != {g["event_id"] for g in expected}:
+        raise ValueError("results source does not match the qualified week")
+    games = []
+    for game in expected:
+        row = by_id[game["event_id"]]
+        for side in ("home", "away"):
+            if ALIASES.get(row[side + "_team"], row[side + "_team"]) != game[side]:
+                raise ValueError("results source disagrees on competitors")
+        kickoff = datetime.fromisoformat(game["kickoff"].replace("Z", "+00:00")).timestamp()
+        final = (row.get("home_score", "").isdigit() and row.get("away_score", "").isdigit()
+                 and now >= kickoff + FINAL_AFTER)
+        games.append({"home": game["home"], "away": game["away"], "kickoff": game["kickoff"],
+            "venue": None, "indoor": False, "event_id": game["event_id"], "completed": final,
+            "status": "STATUS_FINAL" if final else "STATUS_SCHEDULED", "state": "post" if final else "pre"})
+    return {"games": games, "raw": json.dumps(rows, sort_keys=True), "source": SCHEDULE_URL,
+            "fallback": "nflverse_results"}
+
+
+async def week_evidence(primary, season: int, week: int, inventory: dict | None) -> dict:
+    """The scoreboard when it answers; nflverse results when it cannot be reached."""
+    try:
+        return await primary(season, week)
+    except httpx.HTTPError as exc:
+        if not inventory:
+            raise
+        log.warning("NFL scoreboard unreachable season=%s week=%s (%s); using nflverse results",
+                    season, week, type(exc).__name__)
+        body, stamp = await _schedule_csv()
+        return {**results_evidence(body, season, week, inventory["games"], time.time()),
+                "provider_timestamp": stamp}

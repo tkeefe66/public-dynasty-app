@@ -525,3 +525,82 @@ async def test_reconciliation_cadence_never_suppresses_period_discovery(maker, t
         else:
             expected = (2027, '4') if transition == 'new_season' else (2026, '5')
             assert expected in {(r.season, r.period_id) for r in rows}
+
+
+@pytest.mark.asyncio
+async def test_unreachable_scoreboard_keeps_a_ready_recap_ready_with_the_same_facts(
+        maker, tmp_path, enabled, free_sources, monkeypatch):
+    """ESPN refused this server for two days in December 2026. League facts had
+    not changed, so neither may the episode: stored inventory plus nflverse
+    results carry it, and a final keeps the label it was first recorded with."""
+    import httpx
+    from app.services.recap_video import collector
+    from app.services.recap_video.collector import collect_recap
+    from app.services.generation.recap_models import RecapEpisode, RecapObservation
+    from app.services.generation.recap_budget import episode_identity
+    from sleeper_dynasty.api import nfl_inventory
+    answering = collector.fetch_week_evidence
+    async def overtime(season, week):
+        evidence = await answering(season, week)
+        evidence["games"][0]["status"] = "STATUS_FINAL_OVERTIME"
+        return evidence
+    monkeypatch.setattr(collector, "fetch_week_evidence", overtime)
+    await seed_job(maker)
+    async with maker.begin() as db:
+        (await db.get(LeagueSeason, "synthetic")).latest_week = 4
+    @asynccontextmanager
+    async def fence():
+        async with maker.begin() as db:
+            yield db
+    start = int(datetime(2026, 10, 13, 14, tzinfo=timezone.utc).timestamp())
+    await collect_recap(free_sources, "synthetic", tmp_path, fence, start)
+    await collect_recap(free_sources, "synthetic", tmp_path, fence, start + 3600)
+    ident = episode_identity("series", 2026, "4")
+    async with maker() as db:
+        before = await db.get(RecapEpisode, ident)
+        assert before.lifecycle == "ready"
+        facts, count = before.facts_digest, len(list((await db.scalars(select(RecapObservation))).all()))
+
+    def refuse(*args, **kwargs):
+        request = httpx.Request("GET", "https://example.invalid")
+        raise httpx.HTTPStatusError("403", request=request, response=httpx.Response(403, request=request))
+    async def refused_inventory(season):
+        refuse()
+    async def refused_scoreboard(season, week):
+        refuse()
+    async def results():
+        return (b"season,game_type,week,espn,home_team,away_team,home_score,away_score\n"
+                b"2026,REG,4,synthetic-game,BUF,NE,27,24\n"), "synthetic"
+    monkeypatch.setattr(collector, "fetch_inventory", refused_inventory)
+    monkeypatch.setattr(collector, "fetch_week_evidence", refused_scoreboard)
+    monkeypatch.setattr(nfl_inventory, "_schedule_csv", results)
+    assert await collect_recap(free_sources, "synthetic", tmp_path, fence, start + 4500, force=True)
+    async with maker() as db:
+        after = await db.get(RecapEpisode, ident)
+        rows = list((await db.scalars(select(RecapObservation).order_by(RecapObservation.observed_at))).all())
+        latest = json.loads(rows[-1].snapshot_json)
+        assert len(rows) == count + 1
+        assert (after.lifecycle, after.hold, after.facts_digest) == ("ready", "", facts)
+        assert latest["source_errors"] == [] and latest["inventory_verified"] is True
+        assert latest["sources"]["scoreboard:4"]["fallback"] == "nflverse_results"
+        assert latest["observed_games"][0]["status"] == "STATUS_FINAL_OVERTIME"
+
+
+@pytest.mark.asyncio
+async def test_unreachable_scoreboard_with_no_stored_inventory_still_stops(maker, tmp_path, enabled, free_sources, monkeypatch):
+    import httpx
+    from app.services.recap_video import collector
+    from app.services.recap_video.collector import collect_recap
+    async def refused(season):
+        raise httpx.ConnectError("refused")
+    monkeypatch.setattr(collector, "fetch_inventory", refused)
+    await seed_job(maker)
+    async with maker.begin() as db:
+        (await db.get(LeagueSeason, "synthetic")).latest_week = 4
+    @asynccontextmanager
+    async def fence():
+        async with maker.begin() as db:
+            yield db
+    start = int(datetime(2026, 10, 13, 14, tzinfo=timezone.utc).timestamp())
+    with pytest.raises(RuntimeError, match="schedule_inventory_unqualified"):
+        await collect_recap(free_sources, "synthetic", tmp_path, fence, start)

@@ -154,6 +154,10 @@ class ScoreAuthority:
             self._tasks[league_id] = asyncio.create_task(self._load(http, league_id, league))
         try:
             return deepcopy((await self._tasks[league_id]).get(str(week)))
+        except ScoreConflict:
+            # Settled for this observation window: asking again per week would
+            # re-download the whole season for every week of the league.
+            raise
         except Exception:
             self._tasks.pop(league_id, None)
             raise

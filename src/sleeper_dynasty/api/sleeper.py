@@ -49,6 +49,7 @@ class SleeperClient:
         self._client = httpx.AsyncClient(base_url=BASE_URL, timeout=30.0)
         from sleeper_dynasty.api.score_authority import ScoreAuthority
         self._score_authority = ScoreAuthority(score_cache_dir) if score_cache_dir is not None else None
+        self._score_conflicts: set[str] = set()
         # Single-slot memo for _all_week_transactions. See its docstring.
         self._tx_cache_league_id: str | None = None
         self._tx_cache: list[dict] = []
@@ -207,7 +208,19 @@ class SleeperClient:
         reach through to ``self._client`` to get them.
         """
         if self._score_authority:
-            rows = await self._score_authority.rows(self._client, league_id, week)
+            from sleeper_dynasty.api.score_authority import ScoreConflict
+            try:
+                rows = await self._score_authority.rows(self._client, league_id, week)
+            except ScoreConflict as exc:
+                # League data must not freeze on one unreconciled stat
+                # correction: one such week stopped every refresh of a league
+                # for days. Show Sleeper's current numbers here. Recap evidence
+                # (get_recap_source) stays strict and still reports the conflict.
+                if league_id not in self._score_conflicts:
+                    self._score_conflicts.add(league_id)
+                    log.warning("Sleeper scores unreconciled league=%s; league data uses current "
+                                "provider totals, recap evidence stays held (%s)", league_id, exc)
+                rows = None
             if rows is not None:
                 # Legacy numerical consumers require floats; recap evidence
                 # uses the exact strings directly below.

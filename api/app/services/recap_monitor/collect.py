@@ -3,6 +3,7 @@ import json
 import logging
 from datetime import datetime, time, timedelta
 
+import httpx
 from sqlalchemy import select
 
 from app.config import get_settings
@@ -14,7 +15,7 @@ from app.services.platform_client import connected_client
 from app.services.recap_monitor.evidence import game_gate, job_evidence, publication_proof, requires_recovery, video_evidence, workflow_evidence
 from app.services.recap_monitor.state import ZONE
 from app.services.recap_video.periods import scoring_period
-from sleeper_dynasty.api.nfl_inventory import fetch_inventory
+from sleeper_dynasty.api.nfl_inventory import fetch_inventory, week_evidence
 from sleeper_dynasty.api.nfl_schedule import fetch_week_evidence
 from sleeper_dynasty.api.sleeper import SleeperClient
 
@@ -50,7 +51,16 @@ async def collect(config, maker, cache_dir, now, previous):
     year = int(state['season'])
     if year < config.first_season or state.get('season_type') not in ('regular', 'post'):
         return []
-    inventory = await fetch_inventory(year)
+    try:
+        inventory = await fetch_inventory(year)
+    except httpx.HTTPError:
+        # Unreachable is not disagreement: keep the inventory already qualified.
+        from app.services.recap_video.collector import stored_inventory
+        async with maker() as db:
+            stored = await stored_inventory(db, year)
+        if not stored:
+            raise
+        inventory = stored[0]
     week = current_week(inventory['games'], now)
     if not week or (year, week) < (config.first_season, config.first_week):
         return []
@@ -59,7 +69,7 @@ async def collect(config, maker, cache_dir, now, previous):
         observed = []
         for w in period['nfl_weeks']:
             if w not in scoreboard:
-                scoreboard[w] = (await fetch_week_evidence(year, w))['games']
+                scoreboard[w] = (await week_evidence(fetch_week_evidence, year, w, inventory))['games']
             observed.extend(scoreboard[w])
         return game_gate([g for g in inventory['games'] if g['week'] in period['nfl_weeks']], observed, now)
     observations = []
