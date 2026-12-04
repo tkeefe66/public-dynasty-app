@@ -50,7 +50,7 @@ export function AdminWorkspace({ counts, backup, leagues, users, budget }: {
     {/* Keep the single AI controller mounted so changing Admin tabs cannot reset
         mutation locks or the selected recap league and episode. */}
     <div role="tabpanel" id={`admin-panel-${section === 'budget' ? 'budget' : 'writing'}`} aria-labelledby={`admin-tab-${section === 'budget' ? 'budget' : 'writing'}`} tabIndex={0} hidden={section !== 'writing' && section !== 'budget'}>
-      <GenerationControl adminSection={section === 'budget' ? 'budget' : 'writing'} onOpenBudget={() => select('budget')} onBusyChange={setBusy} budgetContent={budgetVisited || section === 'budget' ? budget : null} />
+      <GenerationControl simple adminSection={section === 'budget' ? 'budget' : 'writing'} onOpenBudget={() => select('budget')} onBusyChange={setBusy} budgetContent={budgetVisited || section === 'budget' ? budget : null} />
     </div>
     <div role="tabpanel" id={`admin-panel-${section === 'budget' ? 'writing' : 'budget'}`} aria-labelledby={`admin-tab-${section === 'budget' ? 'writing' : 'budget'}`} hidden />
     <div role="tabpanel" id="admin-panel-leagues" aria-labelledby="admin-tab-leagues" tabIndex={0} hidden={section !== 'leagues'}>{leagues}</div>

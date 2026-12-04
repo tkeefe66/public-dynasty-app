@@ -18,8 +18,11 @@ const pauseReasons: Record<string, string> = {
   owner_paused: "You paused AI writing.", manual_pause: "You paused AI writing.",
 };
 
-export function GenerationControl({ adminSection, onOpenBudget, onBusyChange, budgetContent }: {
+export function GenerationControl({ adminSection, onOpenBudget, onBusyChange, budgetContent, simple = false }: {
   adminSection?: 'writing' | 'budget';
+  /** Lead with one plain status screen; every other control waits behind
+   *  "Show all controls". Nothing is removed, only moved out of the way. */
+  simple?: boolean;
   onOpenBudget?: () => void;
   onBusyChange?: (busy: boolean) => void;
   budgetContent?: ReactNode;
@@ -35,6 +38,8 @@ export function GenerationControl({ adminSection, onOpenBudget, onBusyChange, bu
   const [notice, setNotice] = useState("");
   const [action, setAction] = useState("");
   const [localView, setView] = useState('content');
+  const [advanced, setAdvanced] = useState(false);
+  const [resetting, setResetting] = useState<GenerationFeature | ''>('');
   const [budgetRecapVisited, setBudgetRecapVisited] = useState(false);
   const [budgetView, setBudgetView] = useState<'overview' | 'recap'>('overview');
   const view = adminSection === 'budget' ? 'spend' : adminSection === 'writing' && localView === 'spend' ? 'content' : localView;
@@ -47,6 +52,7 @@ export function GenerationControl({ adminSection, onOpenBudget, onBusyChange, bu
   const [contentType, setContentType] = useState<GenerationFeature | ''>('');
   const [series, setSeries] = useState('');
   const [workView, setWorkView] = useState('review');
+  function openAdvanced(nextView: string) { setAdvanced(true); setView(nextView); if (nextView === 'content') setWorkView('review'); }
   const [budgetSeriesId, setBudgetSeriesId] = useState<string>();
   const [budgetEpisodeId, setBudgetEpisodeId] = useState<string>();
   const [budgetRequestId, setBudgetRequestId] = useState(0);
@@ -91,6 +97,10 @@ export function GenerationControl({ adminSection, onOpenBudget, onBusyChange, bu
   const enabledModes = eligibleLeagues.flatMap(l => Object.entries(l.effective.policy.features).filter(([name, f]) => !f.paused && !breakers[name]?.open).map(([, f]) => f.mode));
   const automatic = enabledModes.includes("automatic"), manual = enabledModes.includes("manual");
   const heading = globallyPaused ? "AI is paused" : automatic ? "Automatic writing is enabled" : manual ? "Waiting for your approval" : "AI writing is off";
+  const statusOnly = simple && adminSection !== 'budget';
+  const openStops = (Object.keys(FEATURE_LABELS) as GenerationFeature[]).filter(f => breakers[f]?.open);
+  const blockedProviders = (overview?.providers || []).filter(provider => provider.hold || provider.cooldown_until > Date.now() / 1000);
+  const waiting = (overview?.jobs.needs_attention || 0) + (overview?.jobs.held || 0);
   const reviewRows = [...stopped.records, ...held.records].filter((row, index, all) => all.findIndex(r => r.id === row.id) === index);
   function openRecapBudget(seriesId: string, episodeId?: string) {
     setBudgetSeriesId(seriesId); setBudgetEpisodeId(episodeId); setBudgetRequestId(value => value + 1); openSpending(true);
@@ -132,7 +142,25 @@ export function GenerationControl({ adminSection, onOpenBudget, onBusyChange, bu
     {notice && <p role="status" className="mb-4 text-prose text-pos-strong">{notice}</p>}
     {loading && <p role="status" className="mb-4 text-prose text-dim">Checking AI status…</p>}
     {overview && <>
-      {adminSection !== "budget" && <><div className={styles.status}><div><h3>{heading}</h3><span>{overview.jobs.needs_attention || 0} stopped · {overview.jobs.held || 0} held · Across all leagues</span></div><button disabled={busy} onClick={() => openSpending()}>Tracked AI spend: <strong className="font-mono">{money(overview.known_cost_microusd)}</strong></button></div>
+      {statusOnly && <section className={styles.simple} aria-labelledby="generation-status-title">
+        <h3 id="generation-status-title">{heading}</h3>
+        <ul className={styles.needs} aria-label="Needs you">
+          {overview.emergency_paused && <li><div><strong>The deployment safety switch is on</strong><p>Turn off the emergency pause in Railway. Nothing here can override it.</p></div></li>}
+          {globallyPaused && overview.effective.blocked_by.map(reason => <li key={reason}><div><strong>{pauseReasons[reason] || `Writing is blocked: ${readable(reason)}.`}</strong><p>Paid writing stays off until this is cleared.</p></div><button className={secondary} disabled={busy} onClick={() => openAdvanced('recovery')}>Open recovery</button></li>)}
+          {blockedProviders.map(provider => <li key={provider.provider + ':' + provider.account_key}><div><strong>{provider.provider} is blocked</strong><p>{provider.hold ? readable(provider.hold) : 'Rate limited'}. Writing that needs it waits.</p></div><button className={secondary} disabled={busy} onClick={() => openAdvanced('recovery')}>Open recovery</button></li>)}
+          {openStops.map(f => <li key={f}><div><strong>{FEATURE_LABELS[f]} stopped itself</strong><p>It failed several times in a row, so its paid writing switched off. Restart it once the cause is fixed.</p>
+            {resetting === f && <ActionForm title={`Restart ${FEATURE_LABELS[f]}`} description="This turns paid writing back on for this feature. If it keeps failing, it stops itself again." submitLabel={`Restart ${FEATURE_LABELS[f]}`} defaultReason="Restarted from the status screen" busy={blocked} onCancel={() => setResetting('')} onSubmit={reason => run(() => generationRequest('/control', { action: 'reset_breaker', feature: f, expected_revision: overview.control.revision, reason, workers_stopped: false }), `${FEATURE_LABELS[f]} restarted.`)} />}</div>
+            {resetting !== f && <button className={secondary} disabled={blocked} onClick={() => setResetting(f)}>Restart</button>}</li>)}
+          {waiting > 0 && <li><div><strong>{waiting} jobs are waiting on you</strong><p>{overview.jobs.needs_attention || 0} stopped and {overview.jobs.held || 0} paused, across all leagues. Data refreshes retry by themselves and are not counted here.</p></div><button className={secondary} disabled={busy} onClick={() => openAdvanced('content')}>Review</button></li>}
+          {overview.unknown_cost_attempts > 0 && <li><div><strong>{overview.unknown_cost_attempts} requests have an unknown cost</strong><p>The provider never confirmed what these cost, so spend may be understated.</p></div><button className={secondary} disabled={busy} onClick={() => openAdvanced('recovery')}>Open recovery</button></li>}
+          {!overview.emergency_paused && !(globallyPaused && overview.effective.blocked_by.length) && !blockedProviders.length && !openStops.length && !waiting && !overview.unknown_cost_attempts && <li><div><strong>Nothing needs you</strong><p>Writing and data refreshes are running normally.</p></div></li>}
+        </ul>
+        <p className={styles.spend}>Tracked AI spend <button disabled={busy} onClick={() => openSpending()}><strong className="font-mono">{money(overview.known_cost_microusd)}</strong></button></p>
+        {action === 'pause' && <ActionForm title="Pause all AI writing" description="Block new paid requests across every league. Requests already sent may still finish and incur charges. Data refreshes continue separately." submitLabel="Confirm pause" busy={blocked} onCancel={() => setAction('')} onSubmit={reason => run(() => generationRequest('/control', { action: 'pause', feature: '', expected_revision: overview.control.revision, reason, workers_stopped: false }), 'AI writing paused across all leagues.')} />}
+        <button className={styles.more} aria-expanded={advanced} aria-controls="generation-all-controls" disabled={busy} onClick={() => setAdvanced(open => !open)}>{advanced ? 'Hide all controls' : 'Show all controls'}</button>
+      </section>}
+      {(!statusOnly || advanced) && <div id="generation-all-controls">
+      {adminSection !== "budget" && !simple && <><div className={styles.status}><div><h3>{heading}</h3><span>{overview.jobs.needs_attention || 0} stopped · {overview.jobs.held || 0} held · Across all leagues</span></div><button disabled={busy} onClick={() => openSpending()}>Tracked AI spend: <strong className="font-mono">{money(overview.known_cost_microusd)}</strong></button></div>
       {overview.emergency_paused && <p className={styles.warning}>The deployment safety switch is on. Turn off the emergency pause in Railway before activating AI here.</p>}
       {globallyPaused && overview.effective.blocked_by.length > 0 && <ul className={styles.warning}>{overview.effective.blocked_by.map(reason => <li key={reason}>{pauseReasons[reason] || `Writing is blocked: ${readable(reason)}.`}</li>)}</ul>}
       {(overview.providers || []).filter(provider => provider.hold || provider.cooldown_until > Date.now() / 1000).map(provider => <p key={provider.provider + ':' + provider.account_key} className={styles.warning}>{provider.provider} / {provider.account_key} is blocked: {provider.hold ? readable(provider.hold) : 'rate limited'}. Review this account under Recovery.</p>)}
@@ -167,6 +195,7 @@ export function GenerationControl({ adminSection, onOpenBudget, onBusyChange, bu
       {((view === 'spend' && !adminSection) || (adminSection && budgetRecapVisited)) && <div hidden={view !== 'spend' || (!!adminSection && budgetView !== 'recap')} className={styles.main}><div className={styles.summary}><div><h3>Tracked AI spend</h3><p>All time, across all leagues. Excludes earlier spending and unrecorded charges. Recap limits below include reserved and carry-forward obligations.</p></div><strong>{money(overview.known_cost_microusd)}</strong></div><GenerationRecapWorkspace key={`budget-link:${budgetRequestId}`} leagues={leagues} busy={blocked} run={run} version={version} budgetSeriesId={budgetSeriesId} budgetRequestId={budgetRequestId} initialEpisodeId={budgetEpisodeId} budgets /></div>}
       {view === 'activity' && <div className={styles.main}><h3>Recent activity</h3><p className="mt-2 text-prose text-dim">What ran, when it ran, and how it ended.</p><GenerationRecords leagues={leagues} busy={blocked} run={run} version={version} onRecapBudget={openRecapBudget} onRecapEpisode={openRecapEpisode} /></div>}
       {view === 'recovery' && <div className={styles.main}><h3>Recovery & records</h3><p className="mt-2 text-prose text-dim">Provider receipts, delivery, and change history. Review the evidence before changing execution controls.</p><GenerationRecovery overview={overview} leagues={leagues} busy={blocked} run={run} version={version} /></div>}
+      </div>}
     </>}
   </section>;
 }
