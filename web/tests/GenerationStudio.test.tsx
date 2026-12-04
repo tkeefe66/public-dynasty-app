@@ -178,6 +178,20 @@ it('counts only what self-repair could not fix as waiting on the owner', async (
   expect(screen.getByText('44 jobs are retrying or waiting by themselves. Nothing to do.')).toBeVisible();
 });
 
+it('names each league that needs Yahoo reconnected and does not call its jobs self-fixing', async () => {
+  // Mutation: fold reconnect jobs into "retrying by themselves", which they are not.
+  request.mockImplementation(async (path = '') => {
+    if (!path) return { control: { hold: '', provider_hold: '', breakers_json: '{}', revision: 7 }, effective, jobs: { held: 12 }, self_repair: { repaired: 0, cleared: 0, waiting: 1, owner: 0, reconnect: 11, checked_at: 1 }, reconnect: [{ league_id: '470.l.1', name: 'Synthetic Yahoo', members: [{ name: 'Sam', reason: 'Yahoo refused the saved sign-in' }], waiting_jobs: 11 }], known_cost_microusd: 0, unknown_cost_attempts: 0 };
+    return { records: [], next_offset: null };
+  });
+  render(<AdminWorkspace counts={{ leagues: 2, users: 1 }} backup={null} leagues={<p>League report</p>} users={<p>User report</p>} budget={<p>App-wide spending</p>} />);
+  const needs = await screen.findByRole('list', { name: 'Needs you' });
+  expect(within(needs).getByText('Synthetic Yahoo needs Yahoo reconnected')).toBeVisible();
+  expect(within(needs).getByText(/Sam Yahoo refused the saved sign-in\. Only this league waits, with 11 stopped jobs/)).toBeVisible();
+  expect(within(needs).queryByText('Nothing needs you')).not.toBeInTheDocument();
+  expect(screen.getByText('1 job is retrying or waiting by itself. Nothing to do.')).toBeVisible();
+});
+
 it('says so plainly when nothing needs the owner', async () => {
   render(<AdminWorkspace counts={{ leagues: 2, users: 1 }} backup={null} leagues={<p>League report</p>} users={<p>User report</p>} budget={<p>App-wide spending</p>} />);
   const needs = await screen.findByRole('list', { name: 'Needs you' });

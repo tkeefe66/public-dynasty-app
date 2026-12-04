@@ -26,8 +26,9 @@ from sqlalchemy import select
 
 from app.services.generation import failure_ledger
 from app.services.generation.commands import FREE_REFRESH_KINDS, cancel, require_actor
-from app.services.generation.free_retry import resume_parked, retry_delay
+from app.services.generation.free_retry import is_free, resume_parked, retry_delay
 from app.services.generation.models import GenerationOperation, stamp
+from app.services.generation.reconnect import job_link, link_state
 from app.services.generation.store import Conflict, Held, audit, dump, lock_control, resolve_policy
 
 log = logging.getLogger(__name__)
@@ -96,7 +97,7 @@ def _due(job, now: int, known=None) -> bool:
 
 
 async def repair_job(db, job, control, now: int, budget: dict) -> str:
-    """Return repaired, cleared, waiting or owner for one stopped job."""
+    """Return repaired, cleared, waiting, owner or reconnect for one stopped job."""
     from app.services.generation import administration
     from app.services.generation.bulk_jobs import blocked_reason
     from app.services.generation.resolution import resolution
@@ -104,6 +105,24 @@ async def repair_job(db, job, control, now: int, budget: dict) -> str:
     paid = job.kind not in FREE_REFRESH_KINDS
     if job.reason == "restore_reapproval_required":
         return "owner"
+    link = await job_link(db, job)
+    if link == "lost":
+        if paid or not await is_free(db, job):
+            # Only that member signing in to Yahoo again can fix this.
+            return "reconnect"
+        # A stopped free import blocks every later one for its league. Close it
+        # so the next scheduled import starts under a member who is connected.
+        await cancel(db, job.id, ACTOR, "The member's Yahoo sign-in was lost; the next import starts fresh")
+        return "cleared"
+    if link == "rebind":
+        # The same member signed in to Yahoo again and Yahoo listed this league
+        # for them. Nothing about the job, its owner or its allowance changes.
+        _, current = await link_state(db, job.actor_id, job.league_id)
+        audit(db, ACTOR, "job_connection_rebound", job.id,
+              "The same member reconnected Yahoo; continuing under the new sign-in",
+              before={"connection_generation": job.connection_generation},
+              after={"connection_generation": current})
+        job.connection_generation = current
     if not paid and await resume_parked(db, job):
         return "repaired"
     guidance = await resolution(db, job)
@@ -140,11 +159,12 @@ async def repair_job(db, job, control, now: int, budget: dict) -> str:
         return "waiting"
     if paid:
         try:
-            # A lost league connection fails the same way every time; retrying
-            # cannot help until that member reconnects.
             await require_actor(db, job)
-        except Held:
-            return "owner"
+        except Held as exc:
+            # The Yahoo sign-in was checked above; what is left of this code is
+            # the five-minute proof of access, which the job renews when it runs.
+            if exc.code != "provider_grant_changed":
+                return "owner"
         probing = json.loads(control.breakers_json).get(job.feature, {}).get("probing")
         limit = 1 if probing else PAID_RESUMES_PER_FEATURE
         queued = await db.scalar(select(GenerationOperation.id).where(
@@ -169,7 +189,7 @@ async def sweep(db, now: int | None = None) -> dict:
     jobs = (await db.scalars(select(GenerationOperation).where(
         GenerationOperation.state.in_(("held", "needs_attention")))
         .order_by(GenerationOperation.created_at).limit(200))).all()
-    counts = {"repaired": 0, "cleared": 0, "waiting": 0, "owner": 0}
+    counts = {"repaired": 0, "cleared": 0, "waiting": 0, "owner": 0, "reconnect": 0}
     budget: dict = {}
     for job in jobs:
         ident, before = job.id, (job.state, job.reason)

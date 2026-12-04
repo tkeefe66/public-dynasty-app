@@ -127,6 +127,7 @@ async def execute(command):
 
 @router.get("")
 async def overview(db: DB):
+    from app.services.generation.reconnect import leagues_needing_reconnect
     from app.services.generation.self_repair import STATUS as self_repair
     from app.services.generation.recap_models import ProviderAccountControl, RecapProviderAttempt
     control = await db.get(GenerationControl, "global")
@@ -141,6 +142,7 @@ async def overview(db: DB):
     return {"providers": providers, "control": data(control) if control else {"id": "global", "revision": 0,
         "hold": "activation_required", "epoch": "", "provider_hold": "", "breakers_json": "{}"},
         "effective": await resolve_policy(db), "jobs": dict(rows), "self_repair": dict(self_repair),
+        "reconnect": await leagues_needing_reconnect(db),
         "known_cost_microusd": int(known + media_known), "unknown_cost_attempts": unknown + media_unknown,
         "execution_epoch_configured": bool(get_settings().generation_execution_epoch),
         "emergency_paused": get_settings().generation_emergency_pause}

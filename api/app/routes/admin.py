@@ -71,6 +71,8 @@ class AdminLeague(BaseModel):
     spend_mtd_usd: float
     active_users: int
     last_activity: str | None
+    # Set only for a Yahoo league no member can currently read.
+    reconnect: dict | None = None
 
 
 class DailyPoint(BaseModel):
@@ -170,6 +172,8 @@ async def leagues(
             lid = record["league_id"]
             spend[lid] = spend.get(lid, 0) + record["cost_usd"]
     activity = await events.league_activity(db)
+    from app.services.generation.reconnect import leagues_needing_reconnect
+    reconnect = {item["league_id"]: item for item in await leagues_needing_reconnect(db)}
     cache = ChainCache(cache_dir=_cache_dir())
     out: list[AdminLeague] = []
     for league_id, count, stored_name in rows:
@@ -186,6 +190,7 @@ async def leagues(
                 spend_mtd_usd=spend.get(league_id, 0.0),
                 active_users=(activity.get(league_id) or {}).get("active_users", 0),
                 last_activity=(activity.get(league_id) or {}).get("last_activity"),
+                reconnect=reconnect.get(league_id),
             )
         )
     out.sort(key=lambda x: x.spend_mtd_usd, reverse=True)
