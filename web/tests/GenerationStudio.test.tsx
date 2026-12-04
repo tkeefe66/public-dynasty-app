@@ -92,6 +92,7 @@ it('routes recap limits through the Admin budget tab while preserving league and
   });
   window.history.replaceState(null, '', '/admin');
   render(<AdminWorkspace counts={{ leagues: 2, users: 1 }} backup={null} leagues={<p>League report</p>} users={<p>User report</p>} budget={<p>App-wide spending</p>} />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Show all controls' }));
   expect(screen.getByRole('tab', { name: 'AI writing' })).toHaveAttribute('aria-selected', 'true');
   fireEvent.change(await screen.findByRole('combobox', { name: 'Content for league' }), { target: { value: 'studio-league' } });
   await waitFor(() => expect(screen.getByRole('button', { name: 'Weekly recap workspace' })).toBeEnabled());
@@ -136,4 +137,39 @@ it('routes recap limits through the Admin budget tab while preserving league and
   await waitFor(() => expect(screen.getByRole('combobox', { name: 'Episode' })).toHaveValue('other-episode'));
   expect(request.mock.calls.filter(call => call[1])).toHaveLength(0);
   window.history.replaceState(null, '', '/admin');
+});
+
+it('leads Admin with one plain status screen and keeps every control one click away', async () => {
+  // Mutation: render the five-view navigation and content studio by default again.
+  request.mockImplementation(async (path = '') => {
+    if (!path) return { control: { hold: '', provider_hold: '', breakers_json: JSON.stringify({ analyst: { open: true } }), revision: 7 }, effective, jobs: { needs_attention: 15, held: 32 }, known_cost_microusd: 29182600, unknown_cost_attempts: 1 };
+    if (path.startsWith('/leagues')) return { records: [{ id: 'studio-league', name: 'Studio League', lifecycle: 'active', hold: '', effective, seasons: [] }], next_offset: null };
+    return { records: [], next_offset: null };
+  });
+  render(<AdminWorkspace counts={{ leagues: 2, users: 1 }} backup={null} leagues={<p>League report</p>} users={<p>User report</p>} budget={<p>App-wide spending</p>} />);
+  const needs = await screen.findByRole('list', { name: 'Needs you' });
+  expect(within(needs).getAllByRole('listitem')).toHaveLength(3);
+  expect(within(needs).getByText('47 jobs are waiting on you')).toBeVisible();
+  expect(within(needs).getByText('15 stopped and 32 paused, across all leagues. Data refreshes retry by themselves and are not counted here.')).toBeVisible();
+  expect(screen.getByText('$29.1826')).toBeVisible();
+  expect(screen.queryByRole('navigation', { name: 'AI writing views' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('heading', { name: 'Content studio' })).not.toBeInTheDocument();
+  // Restarting a stopped feature asks once, then sends exactly that feature.
+  fireEvent.click(within(needs).getByRole('button', { name: 'Restart' }));
+  expect(request.mock.calls.filter(call => call[1])).toHaveLength(0);
+  fireEvent.click(screen.getByRole('button', { name: 'Restart Weekly Analyst' }));
+  await waitFor(() => expect(request).toHaveBeenCalledWith('/control', { action: 'reset_breaker', feature: 'analyst', expected_revision: 7, reason: 'Restarted from the status screen', workers_stopped: false }));
+  fireEvent.click(within(await screen.findByRole('list', { name: 'Needs you' })).getByRole('button', { name: 'Review' }));
+  expect(await screen.findByRole('navigation', { name: 'AI writing views' })).toBeVisible();
+  expect(await screen.findByRole('heading', { name: 'Needs your review' })).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'Hide all controls' }));
+  expect(screen.queryByRole('navigation', { name: 'AI writing views' })).not.toBeInTheDocument();
+});
+
+it('says so plainly when nothing needs the owner', async () => {
+  render(<AdminWorkspace counts={{ leagues: 2, users: 1 }} backup={null} leagues={<p>League report</p>} users={<p>User report</p>} budget={<p>App-wide spending</p>} />);
+  const needs = await screen.findByRole('list', { name: 'Needs you' });
+  expect(within(needs).getAllByRole('listitem')).toHaveLength(1);
+  expect(within(needs).getByText('Nothing needs you')).toBeVisible();
+  expect(within(needs).queryByRole('button')).not.toBeInTheDocument();
 });

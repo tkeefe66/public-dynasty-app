@@ -45,3 +45,15 @@
 @media(max-width:600px) { .header { flex-direction: column; gap: 16px; } .nav button { padding-inline: 10px; } .types { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; } .types button { padding: 12px; } .main { padding: 20px 16px; } .aside { display: block; } .scope label { min-width: 0; width: 100%; } .workNav { gap: 4px; } .workNav button { padding-inline: 10px; } }
 
 .embedded { margin-top: 0; }
+
+.simple { padding: 24px; margin-bottom: 24px; border: 1px solid var(--rule-strong); border-radius: var(--radius); background: var(--surface); font-size: var(--text-body); }
+.simple > h3 { font-family: var(--font-bricolage), 'Bricolage Grotesque', sans-serif; font-size: var(--text-section); font-weight: 700; letter-spacing: -.024em; }
+.needs { margin-top: 16px; }
+.needs > li { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px 24px; padding-block: 16px; border-top: 1px solid var(--rule); }
+.needs > li > div { flex: 1 1 320px; min-width: 0; }
+.needs strong { font-weight: 600; }
+.needs p { margin-top: 4px; max-width: 60ch; color: var(--dim); }
+.spend { padding-block: 16px; border-top: 1px solid var(--rule); color: var(--dim); }
+.spend button { min-height: var(--tap-min); margin-left: 8px; color: var(--ink); text-decoration: underline; text-underline-offset: 4px; }
+.more { min-height: var(--tap-min); color: var(--stamp-strong); font-weight: 600; text-decoration: underline; text-underline-offset: 4px; }
+@media(max-width:600px) { .simple { padding: 20px 16px; } }
