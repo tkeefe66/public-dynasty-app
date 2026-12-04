@@ -100,6 +100,11 @@ async def submit_refresh(db, league_id: str, actor_id: str, *,
         GenerationOperation.state.in_(("queued", "running", "held", "needs_attention")))
         .order_by(GenerationOperation.created_at.desc()).limit(1))
     if active:
+        if actor_kind == "scheduler":
+            # A free job never waits on a person: the scheduler resumes one an
+            # older build parked instead of joining it forever.
+            from app.services.generation.free_retry import resume_parked
+            await resume_parked(db, active)
         return await remember(active)
     last = await db.scalar(select(GenerationOperation).where(
         GenerationOperation.league_id == league_id,

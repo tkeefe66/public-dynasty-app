@@ -17,6 +17,13 @@ _SCOREBOARD = (
     "https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard"
 )
 
+# ESPN's edge refuses some default library identities with a 403. The request
+# is identified honestly as this app rather than left as "python-httpx".
+ESPN_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; dynasty-league-app/1.0)",
+    "Accept": "application/json",
+}
+
 # All 32 NFL team abbreviations (ESPN style).
 NFL_TEAMS = {
     "ARI", "ATL", "BAL", "BUF", "CAR", "CHI", "CIN", "CLE", "DAL", "DEN",
@@ -31,7 +38,7 @@ async def fetch_week_schedule(season: int, week: int) -> list[dict]:
     ``{home, away, kickoff, venue, indoor}`` dicts.
     """
     params = {"seasontype": 2, "week": week, "dates": season}
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(timeout=30.0, headers=ESPN_HEADERS) as client:
         resp = await client.get(_SCOREBOARD, params=params)
         resp.raise_for_status()
         data = resp.json()
@@ -75,7 +82,7 @@ def parse_scoreboard(data: dict, *, strict=False) -> list[dict]:
 async def fetch_week_evidence(season: int, week: int) -> dict:
     """Strict evidence path. Errors remain visible, never masquerade as an empty week."""
     params = {"seasontype": 2, "week": week, "dates": season}
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(timeout=30.0, headers=ESPN_HEADERS) as client:
         logger.info("Fetching NFL completion evidence season=%s week=%s", season, week)
         response = await client.get(_SCOREBOARD, params=params)
         response.raise_for_status()

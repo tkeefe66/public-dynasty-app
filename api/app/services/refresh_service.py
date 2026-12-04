@@ -137,13 +137,22 @@ async def refresh_league(
     await collect_player_news(client, league_id, cache_dir)
     from app.services.analyst import generate_analyst
     options = {"publication_fence": generation_fence} if generation_fence else {}
-    await generate_analyst(client, entry, cache_dir, skip_llm=True, **options)
-    if generation_fence:
-        from app.services.generation.planner import collect_analyst
-        from app.services.generation.models import LeagueSeason
-        async with generation_fence() as db:
-            season = await db.get(LeagueSeason, league_id)
-            await collect_analyst(db, league_id, season.series_id, cache_dir)
+    try:
+        await generate_analyst(client, entry, cache_dir, skip_llm=True, **options)
+        if generation_fence:
+            from app.services.generation.planner import collect_analyst
+            from app.services.generation.models import LeagueSeason
+            async with generation_fence() as db:
+                season = await db.get(LeagueSeason, league_id)
+                await collect_analyst(db, league_id, season.series_id, cache_dir)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        # The league data above is already saved. Weekly Analyst collection has
+        # its own job (analyst_refresh) on its own schedule, which carries this
+        # failure and retries it; it must not mark fresh league data as failed.
+        log.warning("league %s data refreshed; Weekly Analyst collection failed and "
+                    "is left to its own job", league_id, exc_info=True)
     return entry
 
 

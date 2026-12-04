@@ -222,6 +222,7 @@ class Worker:
                 defer_refresh,
                 throttle_error,
             )
+            from app.services.generation.free_retry import defer_free_failure
             throttled = throttle_error(exc)
             if throttled:
                 code = "yahoo_rate_limited"
@@ -247,6 +248,8 @@ class Worker:
                             "provider_outcome_unknown", "response_invalid", "pricing_unknown",
                             "provider_rejected", "attempt_allowance_exhausted"):
                         row.state, row.reason = "held", code
+                    elif code == "execution_failed" and await defer_free_failure(db, row, code, exc):
+                        pass
                     else:
                         await attention(db, job.id, job.generation, code)
             except OwnershipLost:

@@ -15,7 +15,7 @@ from datetime import datetime
 
 import httpx
 
-from sleeper_dynasty.api.nfl_schedule import NFL_TEAMS, _SCOREBOARD
+from sleeper_dynasty.api.nfl_schedule import ESPN_HEADERS, NFL_TEAMS, _SCOREBOARD
 
 log = logging.getLogger(__name__)
 SCHEDULE_URL = "https://raw.githubusercontent.com/nflverse/nfldata/refs/heads/master/data/games.csv"
@@ -102,7 +102,8 @@ async def fetch_inventory(season: int) -> dict:
         secondary = []
         # A calendar-year query alone silently omits January regular-season games.
         for year in (season, season + 1):
-            response = await client.get(_SCOREBOARD, params={"dates": year, "limit": 1000})
+            response = await client.get(_SCOREBOARD, params={"dates": year, "limit": 1000},
+                                        headers=ESPN_HEADERS)
             response.raise_for_status()
             secondary.append(response.content)
     return qualify_inventory(primary.content, secondary, season)

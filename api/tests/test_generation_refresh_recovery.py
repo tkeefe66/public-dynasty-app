@@ -74,7 +74,9 @@ async def test_resumed_analyst_and_ordinary_refresh_cannot_run_together(maker):
 
 
 @pytest.mark.asyncio
-async def test_failed_refresh_waits_for_review_then_runs_one_new_attempt_without_paid_work(maker, tmp_path, monkeypatch):
+async def test_failed_refresh_retries_itself_without_review_or_paid_work(maker, tmp_path, monkeypatch):
+    # A free refresh used to stop for review here, and the scheduler then joined
+    # the stopped job forever: one upstream outage froze every league.
     await seed_refresh(maker, state="queued")
     client = SimpleNamespace(close=AsyncMock())
     connected = AsyncMock(return_value=client)
@@ -85,22 +87,19 @@ async def test_failed_refresh_waits_for_review_then_runs_one_new_attempt_without
     worker = Worker(maker, tmp_path, transport=transport, epoch="test-epoch")
 
     assert await worker.tick()
-    assert not await worker.tick()  # A permanent failure never retries itself.
+    assert not await worker.tick()  # The retry waits for its backoff; no hot loop.
     async with maker.begin() as db:
-        stopped = await db.get(GenerationOperation, "job")
-        assert (stopped.state, stopped.reason) == ("needs_attention", "execution_failed")
-        generation = stopped.generation
-        body = retry_body(stopped)
-        # Repeated member submissions join the stopped job; they do not retry it.
+        waiting = await db.get(GenerationOperation, "job")
+        assert (waiting.state, waiting.reason) == ("queued", "retrying_after_failure")
+        assert waiting.retry_count == 1
+        assert 0 < waiting.next_attempt_at - stamp() <= 900
+        progress = json.loads(waiting.progress_json)
+        assert progress["stage"] == "retrying" and "Scoring mapping needs repair" in progress["last_error"]
+        generation = waiting.generation
+        # A repeated member submission joins the waiting job; it does not jump the backoff.
         joined = await submit_refresh(db, "synthetic", "owner", idempotency_key="new-browser-request")
-        assert joined.id == stopped.id and joined.state == "needs_attention"
-        result = await job_action(db, stopped.id, body, "owner")
-        assert result["state"] == "queued"
-        assert json.loads(result["progress_json"])["stage"] == "queued"
-        assert result["actor_id"] == "owner" and result["max_calls"] == 0
-    async with maker.begin() as db:
-        with pytest.raises(Conflict, match="Job state changed"):
-            await job_action(db, "job", body, "owner")
+        assert joined.id == waiting.id and joined.next_attempt_at == waiting.next_attempt_at
+        waiting.next_attempt_at = 0
 
     build.side_effect = None
     assert await worker.tick()
@@ -113,8 +112,9 @@ async def test_failed_refresh_waits_for_review_then_runs_one_new_attempt_without
         assert job.active_key is None and job.calls == job.max_calls == 0
         assert await db.scalar(select(func.count()).select_from(GenerationOperation)) == 1
         assert await db.scalar(select(func.count()).select_from(ProviderAttempt)) == 0
-        audit = await db.scalar(select(GenerationAudit).where(GenerationAudit.action == "job_resumed"))
-        assert audit.reason == body.reason and audit.target == job.id
+        audit = await db.scalar(select(GenerationAudit).where(
+            GenerationAudit.action == "refresh_retry_scheduled"))
+        assert audit.target == job.id
 
 
 @pytest.mark.asyncio
