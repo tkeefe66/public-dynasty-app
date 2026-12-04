@@ -35,8 +35,15 @@ REQUEST_TIMEOUT_SECONDS = 300.0
 # Full matchup recaps plus standings, bets and outlook can exceed 4096 tokens.
 MAX_TOKENS = 8192
 REVIEW_MAX_TOKENS = 8192
-REVIEW_GROUNDING_VERSION = "recap-owner-evidence-v5"
-REVIEW_GROUNDING_VERSIONS = ("recap-owner-evidence-v1", "recap-owner-evidence-v2", "recap-owner-evidence-v3", "recap-owner-evidence-v4", REVIEW_GROUNDING_VERSION)
+REVIEW_GROUNDING_VERSION = "recap-owner-evidence-v6"
+REVIEW_GROUNDING_VERSIONS = ("recap-owner-evidence-v1", "recap-owner-evidence-v2", "recap-owner-evidence-v3", "recap-owner-evidence-v4", "recap-owner-evidence-v5", REVIEW_GROUNDING_VERSION)
+# Saved requests replay byte-for-byte under their own version, so every newer
+# rule is added for the newer versions only.
+_V2_UP = REVIEW_GROUNDING_VERSIONS[1:]
+_V3_UP = REVIEW_GROUNDING_VERSIONS[2:]
+_V4_UP = REVIEW_GROUNDING_VERSIONS[3:]
+_V5_UP = REVIEW_GROUNDING_VERSIONS[4:]
+_V6_UP = REVIEW_GROUNDING_VERSIONS[5:]
 EDITORIAL_GUIDANCE = """
 Audit arithmetic and attribution across the WHOLE article, including jokes and previews.
 Compute named-player subtotals before comparing them: a QB at 12 plus a TE
@@ -74,6 +81,27 @@ Audit every explicit and implied before-kickoff claim across the entire draft,
 including jokes such as 'they told you not to start him'. Unknown timing requires
 removing that assertion, never inventing a kickoff or treating an inactive label
 as timestamp evidence. Return all timing corrections together in the first review.
+"""
+COUNTING_GUIDANCE = """
+score_tables in the claim evidence index is computed by the application from the
+same saved scores. It is the ONLY source for ranks, ordinals and counts.
+Every "highest", "lowest", "second-highest", "N of the other M", "would have
+beaten" or "would have won" figure, every count of teams above or below a score,
+and every count of starters at, above or below a number MUST be copied from
+score_tables. Do not count, sort or subtract scores yourself, in drafting or
+in review.
+team_scores_highest_first gives each team's rank both ways, how many other teams
+it outscored, and how many OTHER matchups' top score it beats. A score that
+"would have won" another matchup must beat that matchup's top score.
+starters_by_nfl_week gives each team's starter scores highest first, how many
+are at or above 10, 15, 20, 25, 30 and 40, how many are exactly zero, and the
+league's highest individual starters with their ranks. Use only those
+thresholds for starter counts. An empty starting slot counts as a zero.
+If the figure you want is not in score_tables, state no count, rank or
+superlative: name the specific scores instead.
+Reviewer: check each such claim by looking it up in score_tables. A claim that
+matches score_tables is supported. Quote the score_tables value in evidence and
+never replace it with your own recount.
 """
 # Append only for v2. The v1 prompt file and evidence layout are paid-receipt contracts.
 USAGE_UNIT_GUIDANCE = """
@@ -208,7 +236,7 @@ def _claim_evidence(packet: dict, version: str) -> dict:
                 "published_at": published, "publication_relative_to_player_kickoff": relation,
             })
     evidence = {"version": version, "single_swaps": swaps, "player_news_timing": timing}
-    if version in ("recap-owner-evidence-v2", "recap-owner-evidence-v3", "recap-owner-evidence-v4", "recap-owner-evidence-v5"):
+    if version in _V2_UP:
         evidence["player_usage"] = [
             {"source_id": f"/facts/player_context/players/{i}/usage/{field}",
              "player": player["player"], "field": field, "value": player["usage"][field], "unit": unit}
@@ -217,19 +245,22 @@ def _claim_evidence(packet: dict, version: str) -> dict:
                                 ("offense_share", "fraction_of_team_offensive_snaps"))
             if (player.get("usage") or {}).get(field) is not None
         ]
-    if version == 'recap-owner-evidence-v5':
+    if version in _V5_UP:
         evidence['editorial_scope'] = {
             'season': (packet.get('source_snapshot') or {}).get('season', packet.get('season')),
             'upcoming_gap_scope': 'head_to_head_only_not_future_playoff_cutoff',
             'team_score_is_not_individual_score': True,
             'named_subtotals_are_not_entire_nfl_team_contributions': True,
         }
+    if version in _V6_UP:
+        from sleeper_dynasty.llm.recap_score_tables import score_tables
+        evidence['score_tables'] = score_tables(packet)
     return evidence
 
 
 def _writing_packet(packet: dict, version: str) -> dict:
     """Exclude unqualified news only from new writing; keep review/source intact."""
-    if version not in ("recap-owner-evidence-v3", "recap-owner-evidence-v4", "recap-owner-evidence-v5"):
+    if version not in _V3_UP:
         return packet
     result = deepcopy(packet)
     timing = {row["source_id"]: row for row in _claim_evidence(packet, version)["player_news_timing"]}
@@ -449,10 +480,11 @@ class RecapWriter:
         # Keeping this off preserves both literal- and passage-repair receipts.
         self._grounding_prompt = (
             self._grounding_version + "\n" + resources.files(_PROMPTS).joinpath("analyst_grounding.md").read_text()
-            + (USAGE_UNIT_GUIDANCE if self._grounding_version in ("recap-owner-evidence-v2", "recap-owner-evidence-v3", "recap-owner-evidence-v4", "recap-owner-evidence-v5") else "")
-            + (TIMING_GUIDANCE if self._grounding_version in ("recap-owner-evidence-v3", "recap-owner-evidence-v4", "recap-owner-evidence-v5") else "")
-            + (STARTER_GUIDANCE if self._grounding_version in ("recap-owner-evidence-v4", "recap-owner-evidence-v5") else "")
-            + (EDITORIAL_GUIDANCE if self._grounding_version == 'recap-owner-evidence-v5' else '')
+            + (USAGE_UNIT_GUIDANCE if self._grounding_version in _V2_UP else "")
+            + (TIMING_GUIDANCE if self._grounding_version in _V3_UP else "")
+            + (STARTER_GUIDANCE if self._grounding_version in _V4_UP else "")
+            + (EDITORIAL_GUIDANCE if self._grounding_version in _V5_UP else '')
+            + (COUNTING_GUIDANCE if self._grounding_version in _V6_UP else '')
             if grounded_review else None
         )
 
@@ -471,7 +503,7 @@ class RecapWriter:
             system.append({"type": "text", "text": self._grounding_prompt})
 
         user_parts = []
-        packet = editorial_facts(facts, starter_safe=bool(self._grounding_prompt and self._grounding_version in ('recap-owner-evidence-v4', 'recap-owner-evidence-v5')))
+        packet = editorial_facts(facts, starter_safe=bool(self._grounding_prompt and self._grounding_version in _V4_UP))
         if self._grounding_prompt:
             packet = _writing_packet(packet, self._grounding_version)
         if lore:
@@ -560,7 +592,7 @@ class RecapWriter:
         review_prompt = (
             resources.files(_PROMPTS).joinpath("analyst_review.md").read_text()
         )
-        packet = editorial_facts(facts, starter_safe=bool(self._grounding_prompt and self._grounding_version in ('recap-owner-evidence-v4', 'recap-owner-evidence-v5')))
+        packet = editorial_facts(facts, starter_safe=bool(self._grounding_prompt and self._grounding_version in _V4_UP))
         evidence = {
             "facts": packet,
             "outlook": outlook.to_dict() if outlook else None,
@@ -611,7 +643,7 @@ class RecapWriter:
                               for v in checks if v["status"] == "needs_correction"]
                 from sleeper_dynasty.llm.recap_editorial_claims import claim_findings
                 deterministic = (claim_findings(text, facts, outlook)
-                    if self._grounding_version == 'recap-owner-evidence-v5' else [])
+                    if self._grounding_version in _V5_UP else [])
                 if verdict.get("approved") is True and not violations:
                     return deterministic
                 if verdict.get("approved") is False and violations:
