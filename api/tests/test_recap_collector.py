@@ -528,8 +528,9 @@ async def test_reconciliation_cadence_never_suppresses_period_discovery(maker, t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stale_kickoff", [False, True])
 async def test_unreachable_scoreboard_keeps_a_ready_recap_ready_with_the_same_facts(
-        maker, tmp_path, enabled, free_sources, monkeypatch):
+        maker, tmp_path, enabled, free_sources, monkeypatch, stale_kickoff):
     """ESPN refused this server for two days in December 2026. League facts had
     not changed, so neither may the episode: stored inventory plus nflverse
     results carry it, and a final keeps the label it was first recorded with."""
@@ -574,13 +575,26 @@ async def test_unreachable_scoreboard_keeps_a_ready_recap_ready_with_the_same_fa
     monkeypatch.setattr(collector, "fetch_inventory", refused_inventory)
     monkeypatch.setattr(collector, "fetch_week_evidence", refused_scoreboard)
     monkeypatch.setattr(nfl_inventory, "_schedule_csv", results)
+    # One league's last final was recorded under an older schedule revision
+    # (2026-12-04): its stale kickoff must not read as a schedule conflict.
+    async with maker.begin() as db:
+        for old in (await db.scalars(select(RecapObservation))).all() if stale_kickoff else []:
+            snap = json.loads(old.snapshot_json)
+            for game in snap["observed_games"]:
+                game["kickoff"] = "1999-01-01T00:00Z"
+            old.snapshot_json = json.dumps(snap)
     assert await collect_recap(free_sources, "synthetic", tmp_path, fence, start + 4500, force=True)
     async with maker() as db:
         after = await db.get(RecapEpisode, ident)
         rows = list((await db.scalars(select(RecapObservation).order_by(RecapObservation.observed_at))).all())
         latest = json.loads(rows[-1].snapshot_json)
         assert len(rows) == count + 1
-        assert (after.lifecycle, after.hold, after.facts_digest) == ("ready", "", facts)
+        if stale_kickoff:
+            # The edited record no longer matches, so the facts settle again;
+            # what matters is that collection succeeded with no conflict.
+            assert (after.hold, after.facts_digest) == ("facts_unstable", facts)
+        else:
+            assert (after.lifecycle, after.hold, after.facts_digest) == ("ready", "", facts)
         assert latest["source_errors"] == [] and latest["inventory_verified"] is True
         assert latest["sources"]["scoreboard:4"]["fallback"] == "nflverse_results"
         assert latest["observed_games"][0]["status"] == "STATUS_FINAL_OVERTIME"

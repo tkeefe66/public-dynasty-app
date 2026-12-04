@@ -272,7 +272,11 @@ async def _collect_recap(client, league_id, cache_dir, fence, now: int, *, force
                 for game in evidence["games"]:
                     first = (settled or {}).get(game["event_id"])
                     if first and game.get("completed") is True:
-                        game = {**game, **first}
+                        # Only the label is kept. Teams and kickoff come from the
+                        # current source and are checked against the inventory:
+                        # an old record of them reads as a schedule conflict once
+                        # the inventory has been revised.
+                        game = {**game, **{k: first[k] for k in ("status", "completed", "state") if k in first}}
                     original = by_id.get(game["event_id"])
                     if original and any(game.get(k) != original.get(k) for k in ("home", "away", "kickoff")):
                         period_errors.append("schedule_identity_conflict")
