@@ -178,3 +178,61 @@ def test_a_job_whose_league_connection_is_gone_is_not_retried(repair_db):  # noq
     result = run_sweep(repair_db)
     row = job(repair_db, "orphan")
     assert (row.state, row.retry_count) == ("held", 0) and result["owner"] >= 1
+
+
+YAHOO = "470.l.1"
+
+
+def yahoo(maker, *, status="connected", generation="new", grant="new"):
+    from app.db.models import LeagueMembership, YahooConnection, YahooLeagueGrant
+
+    async def run():
+        async with maker.begin() as db:
+            db.add(LeagueMembership(user_id="owner", league_id=YAHOO, league_name="Synthetic Yahoo"))
+            db.add(YahooConnection(user_id="owner", generation=generation, sealed_tokens="x",
+                                   expires_at=0, status=status))
+            if grant:
+                # Expired on purpose: the five-minute proof is renewed when the job runs.
+                db.add(YahooLeagueGrant(user_id="owner", league_id=YAHOO, generation=grant, expires_at=1))
+    asyncio.run(run())
+
+
+def test_backlog_continues_after_the_same_member_reconnects_yahoo(repair_db):  # noqa: F811
+    # Mutation: leave the saved sign-in id alone and the job fails the same way forever.
+    yahoo(repair_db)
+    add(repair_db, "backlog", "held", "provider_grant_changed", league_id=YAHOO,
+        connection_generation="old", actor_kind="admin")
+    result = run_sweep(repair_db)
+    row = job(repair_db, "backlog")
+    assert (row.state, row.connection_generation, row.max_calls) == ("queued", "new", 2)
+    assert result["repaired"] == 1 and result["reconnect"] == 0
+
+    async def audits():
+        async with repair_db() as db:
+            return (await db.scalars(select(GenerationAudit.action).where(
+                GenerationAudit.target == "backlog"))).all()
+    assert "job_connection_rebound" in asyncio.run(audits())
+
+
+def test_a_refused_yahoo_sign_in_waits_for_the_member_and_is_listed(client, repair_db):  # noqa: F811
+    yahoo(repair_db, status="reconnect", generation="old", grant="old")
+    add(repair_db, "stuck", "held", "provider_grant_changed", league_id=YAHOO, connection_generation="old")
+    result = run_sweep(repair_db)
+    assert (job(repair_db, "stuck").state, result["reconnect"], result["repaired"]) == ("held", 1, 0)
+    listed = client.get("/api/admin/generation").json()["reconnect"]
+    assert [(row["league_id"], row["name"], row["waiting_jobs"]) for row in listed] == [(YAHOO, "Synthetic Yahoo", 1)]
+    assert "refused" in listed[0]["members"][0]["reason"]
+
+
+def test_a_connected_league_is_not_listed(client, repair_db):  # noqa: F811
+    yahoo(repair_db)
+    assert client.get("/api/admin/generation").json()["reconnect"] == []
+
+
+def test_a_free_import_stuck_on_a_lost_sign_in_is_closed_so_the_next_one_can_start(repair_db):  # noqa: F811
+    # A stopped import is "active", so every later scheduled import joined it forever.
+    yahoo(repair_db, grant="")
+    add(repair_db, "import", "held", "provider_grant_changed", kind="refresh", feature="",
+        league_id=YAHOO, max_calls=0, connection_generation="old")
+    result = run_sweep(repair_db)
+    assert (job(repair_db, "import").state, result["cleared"]) == ("cancelled", 1)

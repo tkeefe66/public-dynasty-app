@@ -39,12 +39,15 @@ export interface ControlState {
 export interface ProviderControl {
   provider: string; account_key: string; hold: string; cooldown_until: number; revision: number; max_concurrency: number;
 }
+export interface ReconnectLeague { league_id: string; name: string | null; members: { name: string; reason: string }[]; waiting_jobs: number }
+
 export interface GenerationOverview {
   providers?: ProviderControl[];
   control: ControlState;
   effective: EffectivePolicy;
   jobs: Record<string, number>;
-  self_repair?: { repaired?: number; cleared?: number; waiting?: number; owner?: number; checked_at?: number };
+  self_repair?: { repaired?: number; cleared?: number; waiting?: number; owner?: number; reconnect?: number; checked_at?: number };
+  reconnect?: ReconnectLeague[];
   known_cost_microusd: number;
   unknown_cost_attempts: number;
   execution_epoch_configured: boolean;

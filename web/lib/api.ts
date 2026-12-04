@@ -350,6 +350,7 @@ export interface AdminLeague {
   spend_mtd_usd: number;
   active_users: number;
   last_activity: string | null;
+  reconnect?: { members: { name: string; reason: string }[]; waiting_jobs: number } | null;
 }
 
 export interface AdminUserLeague {

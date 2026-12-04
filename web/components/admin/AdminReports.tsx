@@ -95,6 +95,29 @@ export function LeagueReport({ leagues: allLeagues }: { leagues: AdminLeague[] }
           </p>
         ) : (
           <div className="mt-3">
+            {leagues.some((lg) => lg.reconnect) && (
+              <div className="mb-3">
+                <Panel>
+                  <Row cols="minmax(0,1fr)" variant="head">
+                    <div>Needs Yahoo reconnected</div>
+                  </Row>
+                  {leagues.filter((lg) => lg.reconnect).map((lg) => (
+                    <Row key={lg.league_id} cols="minmax(0,1fr)">
+                      <div className="min-w-0 py-2">
+                        <Link href={`/league/${lg.league_id}`} className="hover:underline">
+                          {lg.name ?? `League ${lg.league_id}`}
+                        </Link>
+                        <p className="text-prose text-dim">
+                          {lg.reconnect!.members.map((m) => `${m.name} ${m.reason}`).join(". ")}.
+                          {lg.reconnect!.waiting_jobs ? ` ${lg.reconnect!.waiting_jobs} stopped ${lg.reconnect!.waiting_jobs === 1 ? "job waits" : "jobs wait"}.` : ""}
+                          {" "}Only this league waits; its work continues by itself once a member signs in to Yahoo again.
+                        </p>
+                      </div>
+                    </Row>
+                  ))}
+                </Panel>
+              </div>
+            )}
             {/* Desktop — six columns on one rule. */}
             <div className="hidden min-[701px]:block">
               <Panel>
