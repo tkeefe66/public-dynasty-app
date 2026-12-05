@@ -43,7 +43,13 @@ def completed_regular(league):
     return min(int(settings.get("last_scored_leg") or 0), int(settings.get("playoff_week_start") or 15) - 1)
 
 
-def reconciles(league, rosters, weeks):
+# Sleeper corrects player statistics after a week settles, and its weekly
+# totals then drift from the stored season totals by cents. When every record
+# still matches exactly, a drift this small cannot be a different result.
+POINTS_TOLERANCE = Decimal(1)
+
+
+def reconciles(league, rosters, weeks, tolerance=Decimal(0)):
     try:
         expected = {r["roster_id"]: r["settings"] for r in rosters}
         if not expected or len(expected) != len(rosters):
@@ -74,8 +80,8 @@ def reconciles(league, rosters, weeks):
                     totals[row["roster_id"]][2 if own > median else 3 if own < median else 4] += 1
         for rid, (pf, pa, wins, losses, ties) in totals.items():
             s = expected[rid]
-            if (pf != number(s["fpts"]) + number(s.get("fpts_decimal", 0)) / 100
-                    or pa != number(s["fpts_against"]) + number(s.get("fpts_against_decimal", 0)) / 100
+            if (abs(pf - number(s["fpts"]) - number(s.get("fpts_decimal", 0)) / 100) > tolerance
+                    or abs(pa - number(s["fpts_against"]) - number(s.get("fpts_against_decimal", 0)) / 100) > tolerance
                     or (wins, losses, ties) != (s["wins"], s["losses"], s.get("ties", 0))):
                 return False
         return True
@@ -84,6 +90,16 @@ def reconciles(league, rosters, weeks):
 
 
 def reconcile_scores(league, rosters, current, previous):
+    try:
+        return _exact_scores(league, rosters, current, previous)
+    except ScoreConflict:
+        # Records are compared exactly here; only the points totals get slack.
+        if reconciles(league, rosters, current, POINTS_TOLERANCE):
+            return deepcopy(current)
+        raise
+
+
+def _exact_scores(league, rosters, current, previous):
     if reconciles(league, rosters, current):
         return deepcopy(current)
     retained = deepcopy(current)
@@ -188,6 +204,10 @@ class ScoreAuthority:
             "results": {w: [{"roster_id": r["roster_id"], "matchup_id": r["matchup_id"],
                              "points": str(points(r))} for r in rows] for w, rows in resolved.items()},
         }
+        if not reconciles(league, rosters, resolved):
+            self.evidence[league_id]["points_drift"] = "records exact; season points within 1 of weekly totals"
+            log.warning("Sleeper weekly totals differ from season totals by under a point league=%s; "
+                        "records match exactly, current weekly scores used", league_id)
         self.directory.mkdir(parents=True, exist_ok=True)
         write_json_atomic(path, {"season": league["season"], "weeks": resolved,
                                  "verification": self.evidence[league_id]})
