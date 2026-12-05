@@ -19,6 +19,31 @@ from app.services.generation.registry import register_entry
 from app.services.generation.store import digest, dump, lock_control
 
 
+# Older stories and blurbs are cheap and are written without asking. Older
+# Weekly Analyst recaps and videos cost far more and stay on approval.
+HISTORY_AUTO = ("trade_story", "gm_rating_blurb", "franchise_blurb")
+_history_memo: dict = {}
+
+
+async def history_auto(db, feature, now=None) -> bool:
+    """True while old content of this kind may be written without approval.
+
+    It needs a monthly limit to be set, and it stops once half of that limit is
+    committed, so catching up on history can never take the money this month's
+    new content needs.
+    """
+    if feature not in HISTORY_AUTO:
+        return False
+    now = stamp() if now is None else now
+    if _history_memo.get("until", 0) <= now or _history_memo.get("db") != id(db.bind):
+        from app.services.generation.recap_budget import _app_balance, _obligations
+        app = await _app_balance(db, await _obligations(db), now)
+        cap, left = app["month_microusd"], app["balance"]["remaining_microusd"]
+        _history_memo.update(until=now + 30, db=id(db.bind),
+                             allowed=bool(cap) and left is not None and left * 2 > cap)
+    return _history_memo["allowed"]
+
+
 async def observe(db, *, series_id, league_id, feature, subject, event, payload):
     await lock_control(db)
     series = await db.get(LeagueSeries, series_id)
@@ -40,8 +65,11 @@ async def observe(db, *, series_id, league_id, feature, subject, event, payload)
     row.hold = ""
     event_at = int(payload.get("event_at") or 0)
     week = int(payload.get("week") or 0)
-    if (not series.activated_at or event_at <= series.activated_at
-            or (feature != "trade_story" and week <= series.activation_week)):
+    if not series.activated_at:
+        row.hold = "historical_approval_required"
+    elif ((event_at <= series.activated_at
+            or (feature != "trade_story" and week <= series.activation_week))
+            and not await history_auto(db, feature)):
         row.hold = "historical_approval_required"
     head = await db.get(ArtifactHead, subject)
     if head and head.hold:
@@ -99,15 +127,22 @@ async def automatic_eligibility(db, season, feature, payload, now):
             # Exact admitted identity remains usable at rollover. Permission,
             # feature and actor checks remain at admission/dispatch/publication.
             return ""
+    series = await db.get(LeagueSeries, season.series_id)
+    if not series.activated_at:
+        # The league was never switched on for writing; nothing is automatic.
+        return "historical_approval_required"
     current_year = await db.scalar(select(func.max(LeagueSeason.season)).where(
         LeagueSeason.series_id == season.series_id))
     if season.season != current_year or (payload.get("season") and payload["season"] != current_year):
-        return "historical_approval_required"
-    series = await db.get(LeagueSeries, season.series_id)
-    if (not series.activated_at or int(payload.get("event_at") or 0) <= series.activated_at
+        reason = "historical_approval_required"
+    elif (int(payload.get("event_at") or 0) <= series.activated_at
             or (feature != "trade_story" and int(payload.get("week") or 0) <= series.activation_week)):
-        return "historical_approval_required"
-    return automatic_reason(season, feature, payload, now)
+        reason = "historical_approval_required"
+    else:
+        reason = automatic_reason(season, feature, payload, now)
+    if reason == "historical_approval_required" and await history_auto(db, feature, now):
+        return ""
+    return reason
 
 
 def _origin(raw, tx, fallback):

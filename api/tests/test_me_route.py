@@ -131,7 +131,7 @@ def test_league_reports_actual_refresh_state_without_job_payload(client, maker, 
 
 def test_failed_update_preserves_cache_availability(client, maker, monkeypatch):
     assert client.post("/api/me/leagues", json={"league_id": "L1", "name": "My league"}).status_code == 201
-    monkeypatch.setattr("app.routes.me.ChainCache.read", lambda *a, **kw: SimpleNamespace(
+    monkeypatch.setattr("app.routes.me.ChainCache.summary", lambda *a, **kw: SimpleNamespace(
         league_name_by_id={"L1": "My league"}, league_season_by_id={"L1": 2026},
     ))
 
