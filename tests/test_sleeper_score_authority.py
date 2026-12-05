@@ -63,11 +63,12 @@ def test_conflicts_fail_explicitly_instead_of_selecting_unverified_scores(change
         reconcile_scores(league, rosters, current, saved)
 
 
-def test_subpoint_disagreement_is_not_rounded_away():
+def test_subpoint_disagreement_is_accepted_as_is_never_rounded():
+    # Reversed on 2026-12-05 by the owner's decision: two real leagues were
+    # held all season over cents. The weekly score is kept, not adjusted.
     league, rosters, current = evidence()
     current["1"][0]["points"] = "133.65"
-    with pytest.raises(ScoreConflict):
-        reconcile_scores(league, rosters, current, {})
+    assert reconcile_scores(league, rosters, current, {})["1"][0]["points"] == "133.65"
 
 
 def test_official_correction_and_unsettled_player_change_coexist():
@@ -172,3 +173,23 @@ async def test_unknown_conflict_invalidates_recap_source_without_baseline(tmp_pa
         assert not list(tmp_path.rglob("*.json"))
     finally:
         await c.close()
+
+
+def test_cents_of_stat_correction_do_not_block_a_league_whose_records_match():
+    league, rosters, weeks = evidence()
+    weeks["1"][0]["points"] = "133.17"  # official says 133.66; still beats 132.72
+    assert reconcile_scores(league, rosters, weeks, {})["1"][0]["points"] == "133.17"
+
+
+def test_drift_that_changes_a_result_is_still_a_conflict():
+    league, rosters, weeks = evidence()
+    weeks["1"][0]["points"] = "132.70"  # under a point of drift, but the loser now
+    with pytest.raises(ScoreConflict):
+        reconcile_scores(league, rosters, weeks, {})
+
+
+def test_drift_over_a_point_is_still_a_conflict():
+    league, rosters, weeks = evidence()
+    weeks["1"][0]["points"] = "135.00"
+    with pytest.raises(ScoreConflict):
+        reconcile_scores(league, rosters, weeks, {})
