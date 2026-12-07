@@ -24,11 +24,11 @@ from types import SimpleNamespace
 
 from sqlalchemy import select
 
-from app.services.generation import failure_ledger
+from app.services.generation import failure_ledger, owner_alert
 from app.services.generation.commands import FREE_REFRESH_KINDS, cancel, require_actor
 from app.services.generation.free_retry import is_free, resume_parked, retry_delay
 from app.services.generation.models import GenerationOperation, stamp
-from app.services.generation.reconnect import job_link, link_state
+from app.services.generation.reconnect import job_link, leagues_needing_reconnect, link_state
 from app.services.generation.store import Conflict, Held, audit, dump, lock_control, resolve_policy
 
 log = logging.getLogger(__name__)
@@ -100,6 +100,8 @@ async def repair_job(db, job, control, now: int, budget: dict) -> str:
     """Return repaired, cleared, waiting, owner or reconnect for one stopped job."""
     from app.services.generation import administration
     from app.services.generation.bulk_jobs import blocked_reason
+    from app.repositories.app_settings import get_monthly_budget
+    from app.services.generation.planner import HISTORY_AUTO, history_auto
     from app.services.generation.resolution import resolution
 
     paid = job.kind not in FREE_REFRESH_KINDS
@@ -149,13 +151,22 @@ async def repair_job(db, job, control, now: int, budget: dict) -> str:
     block = await blocked_reason(db, job, control)
     if block in GATES:
         return "waiting"
-    if block or exhausted:
+    # Old stories and blurbs that stopped for approval before that approval was
+    # dropped. Their earlier attempts were spent against a rule that is gone,
+    # so those attempts do not count against them.
+    forgiven = False
+    if paid and job.reason == "historical_approval_required" and job.feature in HISTORY_AUTO:
+        if await history_auto(db, job.feature, now):
+            forgiven = True
+        elif await get_monthly_budget(db) > 0:
+            return "waiting"  # over half the monthly limit; next month clears it
+    if block or (exhausted and not forgiven):
         return "owner"
     known = await failure_ledger.for_job(db, job)
-    if failure_ledger.hopeless(known, job):
+    if failure_ledger.hopeless(known, job) and not forgiven:
         # Repairs have never fixed this failure: it is a bug, not bad luck.
         return "owner"
-    if not _due(job, now, known):
+    if not _due(job, now, None if forgiven else known):
         return "waiting"
     if paid:
         try:
@@ -191,6 +202,7 @@ async def sweep(db, now: int | None = None) -> dict:
         .order_by(GenerationOperation.created_at).limit(200))).all()
     counts = {"repaired": 0, "cleared": 0, "waiting": 0, "owner": 0, "reconnect": 0}
     budget: dict = {}
+    needs: dict = {}
     for job in jobs:
         ident, before = job.id, (job.state, job.reason)
         try:
@@ -203,15 +215,23 @@ async def sweep(db, now: int | None = None) -> dict:
             log.exception("self-repair could not assess operation=%s", ident)
             outcome = "owner"
         counts[outcome] += 1
+        if outcome == "owner":
+            needs["job:" + ident] = owner_alert.describe(job.feature or "", before[1])
         if outcome in ("repaired", "cleared"):
             log.info("self-repair %s operation=%s kind=%s feature=%s was=%s/%s",
                      outcome, ident, job.kind, job.feature, *before)
+    for feature, item in json.loads(control.breakers_json).items():
+        if item.get("open") and item.get("probes", 0) >= len(PROBE_DELAYS):
+            label = owner_alert.LABELS.get(feature, feature)
+            needs["stop:" + feature] = f"{label}: safety stop still closed after every self-test"
+    for league in await leagues_needing_reconnect(db):
+        needs["reconnect:" + league["league_id"]] = f"{league['name']}: a member needs to reconnect Yahoo"
     result = {**counts, "probed": probed, "checked_at": now, "problems": await failure_ledger.top(db)}
     STATUS.clear()
     STATUS.update(result)
     if counts["repaired"] or counts["cleared"] or probed:
         log.info("self-repair sweep %s", result)
-    return result
+    return {**result, "needs_owner": needs}
 
 
 async def maybe_sweep(maker) -> None:
@@ -222,4 +242,9 @@ async def maybe_sweep(maker) -> None:
         return
     _last_sweep = now
     async with maker.begin() as db:
-        await sweep(db, now)
+        result = await sweep(db, now)
+    try:
+        # After the sweep's transaction, so no lock is held while sending.
+        await owner_alert.maybe_send(maker, result["needs_owner"], now)
+    except Exception as exc:
+        log.warning("owner alert failed type=%s; the next sweep tries again", type(exc).__name__)
