@@ -318,6 +318,10 @@ async def sweep(db, now: int | None = None) -> dict:
     from app.services.generation.registry import activate_verified
     for series_id in await activate_verified(db):
         log.info("self-repair switched on league series=%s", series_id)
+    from app.services.recap_video.corrections import restore_inventory_withdrawals
+    restored = await restore_inventory_withdrawals(db)
+    if restored:
+        log.info("self-repair restored %s recap weeks withdrawn for late-collected earlier weeks", restored)
     jobs = (await db.scalars(select(GenerationOperation).where(
         GenerationOperation.state.in_(("held", "needs_attention")))
         .order_by(GenerationOperation.created_at).limit(200))).all()

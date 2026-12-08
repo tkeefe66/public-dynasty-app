@@ -743,3 +743,33 @@ async def test_manual_publication_audience_is_bound_to_preview(maker,tmp_path,mo
         with pytest.raises(Held,match='publication_preview_changed'):
             await p.record_approval(db,ident,0,None,audience=approval_audience,
                 reviewer=SimpleNamespace(id='admin',is_admin=True),reason='Review',preview_digest=preview['digest'])
+
+
+@pytest.mark.asyncio
+async def test_a_recap_withdrawn_for_a_late_collected_earlier_week_is_restored(maker,tmp_path,monkeypatch):
+    import json
+    from app.routes.analyst import analyst_archive
+    from app.services.analyst_store import AnalystStore
+    from app.services.generation.models import ContentArtifact
+    from app.services.generation.recap_models import RecapEpisode
+    from app.services.recap_video.corrections import invalidate_episode, restore_inventory_withdrawals
+    ident = await ready_article(maker,tmp_path,monkeypatch)
+    async with maker.begin() as db:
+        article = json.loads((await db.get(ContentArtifact,'article')).payload_json)
+    AnalystStore(tmp_path).save('synthetic',article)
+    async with maker.begin() as db:
+        episode = await db.get(RecapEpisode,ident)
+        await invalidate_episode(db,episode,'recap_dependency_inventory_changed')
+    async with maker.begin() as db:
+        assert (await analyst_archive('synthetic',db))['editions'] == []
+        assert await restore_inventory_withdrawals(db) == 1
+    async with maker.begin() as db:
+        assert len((await analyst_archive('synthetic',db))['editions']) == 1
+        assert (await db.get(RecapEpisode,ident)).hold == ''
+        assert await restore_inventory_withdrawals(db) == 0
+    # Any other reason is a real correction and is never undone here.
+    async with maker.begin() as db:
+        await invalidate_episode(db,await db.get(RecapEpisode,ident),'recap_facts_changed')
+    async with maker.begin() as db:
+        assert await restore_inventory_withdrawals(db) == 0
+        assert (await analyst_archive('synthetic',db))['editions'] == []

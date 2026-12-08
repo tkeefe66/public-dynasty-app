@@ -63,6 +63,45 @@ async def invalidate_episode(db, episode, reason, *, actor_id='api-observer'):
     return withdrawn
 
 
+INVENTORY = 'recap_dependency_inventory_changed'
+
+
+async def restore_inventory_withdrawals(db) -> int:
+    """Undo withdrawals made only because an earlier week was collected late.
+
+    That reason never meant a recap was wrong, and nothing else clears it: the
+    automatic correction refuses any episode whose hold starts with
+    recap_dependency. A recap withdrawn for any other reason, by anyone else,
+    or held on its publication row is left exactly as it is.
+    """
+    from app.services.generation.models import GenerationAudit
+    from app.services.recap_video.publication import edition_row
+    episodes = (await db.scalars(select(RecapEpisode).where(
+        RecapEpisode.lifecycle == 'correction', RecapEpisode.hold == INVENTORY))).all()
+    for episode in episodes:
+        public = await edition_row(db, episode.league_id, episode.season, episode.week)
+        if public and public.withdrawn and not public.hold:
+            last = await db.scalar(select(GenerationAudit).where(GenerationAudit.target == public.episode_id,
+                GenerationAudit.action == 'recap_publication_withdrawn')
+                .order_by(GenerationAudit.created_at.desc(), GenerationAudit.id.desc()).limit(1))
+            if (last and (last.actor_id, last.reason) == ('api-observer', INVENTORY)
+                    and json.loads(last.after_json).get('authority_revision') == public.authority_revision):
+                current = public.projected_revision == public.authority_revision - 1
+                public.withdrawn = False
+                public.authority_revision += 1
+                if current:
+                    public.projected_revision = public.authority_revision
+                audit(db, 'self-repair', 'recap_publication_restored', public.episode_id,
+                      'Withdrawn only because an earlier week was collected late',
+                      after={'authority_revision': public.authority_revision})
+        # The next observation recomputes the state from the week's own facts.
+        episode.lifecycle, episode.hold = ('ready' if episode.admitted_at else 'held'), ''
+        for row in (await db.scalars(select(RecapAttention).where(RecapAttention.episode_id == episode.episode_id,
+                RecapAttention.reason == INVENTORY))).all():
+            row.state = 'resolved'
+    return len(episodes)
+
+
 async def withdraw_changed(db, episode, snapshot):
     from app.services.recap_video.readiness import competitive_digest, evaluate_readiness, previous_competitive_digest
     from app.services.recap_video.publication import edition_row

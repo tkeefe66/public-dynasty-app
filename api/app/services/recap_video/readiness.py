@@ -195,7 +195,7 @@ async def observe_period(db, key: EpisodeKey, snapshot: dict, now: int) -> str:
         db.add(row)
     elif row.league_id != snapshot["league_id"] or row.week != snapshot["week"] or row.nfl_weeks_json != dump(snapshot.get("nfl_weeks", [])):
         raise ValueError("Episode period membership changed; review scoring rules")
-    from app.services.recap_video.corrections import withdraw_changed, bind_dependencies, invalidate_episode
+    from app.services.recap_video.corrections import withdraw_changed, bind_dependencies
     was_new = not row.latest_observation_id
     await withdraw_changed(db, row, snapshot)
     if now < row.observed_at:
@@ -252,12 +252,14 @@ async def observe_period(db, key: EpisodeKey, snapshot: dict, now: int) -> str:
     await collect_correction(db, row)
     await bind_dependencies(db, row)
     if was_new:
-        # A late-discovered earlier period was never reviewed as context.
+        # A late-discovered earlier period becomes context for the later ones.
+        # It proves nothing wrong with them, so they are bound to it and left
+        # published: withdrawing them here took 25 published recaps away from
+        # members on 2026-12-08, the day earlier weeks began to be collected.
         later_rows = (await db.scalars(select(RecapEpisode).where(RecapEpisode.series_id == row.series_id,
             RecapEpisode.season == row.season, RecapEpisode.week > row.week))).all()
         for later in later_rows:
             await bind_dependencies(db, later)
-            await invalidate_episode(db, later, "recap_dependency_inventory_changed")
     log.info("Recap readiness episode=%s state=%s reason=%s due=%s", ident, row.lifecycle, row.hold, row.next_observation_at)
     return ident
 
