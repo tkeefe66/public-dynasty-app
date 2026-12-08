@@ -76,6 +76,16 @@ _EPITHET = re.compile(
     re.I,
 )
 
+# Words that end a verb's object. "Vikings acquired Jayden Reed for Romeo Doubs"
+# says Reed was acquired, not Doubs: without this boundary the most natural
+# sentence a trade story can contain was read as a reversal, and every retry
+# that wrote it failed the same way.
+_OBJECT_ENDS = (
+    r"for|from|to|by|with|in|at|as|while|after|before|when|without|instead|than|"
+    r"via|but|then|who|which|that|sending|giving|trading|shipping|moving|losing|"
+    r"surrendering|dealing|swapping|flipping"
+)
+
 _PICK_RE = re.compile(r"\bpick\b", re.I)
 
 
@@ -120,7 +130,7 @@ def _subject_did(text: str, owner: str, verbs: str, name: str) -> bool:
     for variant in _name_variants(name):
         pat = re.compile(
             rf"\b{re.escape(owner)}\b(?!['’]s)(?:\s+\w+){{0,3}}?\s+"
-            rf"(?:{verbs})\b(?:\s+\w+){{0,4}}?\s+{re.escape(variant)}\b", re.I)
+            rf"(?:{verbs})\b(?:\s+(?!(?:{_OBJECT_ENDS})\b)\w+){{0,4}}?\s+{re.escape(variant)}\b", re.I)
         if pat.search(text):
             return True
     return False

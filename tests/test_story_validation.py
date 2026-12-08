@@ -128,3 +128,26 @@ def test_short_punchy_headline_is_allowed():
     facts = _facts()
     v = find_violations("Grand larceny", "Avery shipped Mike Evans for picks.", facts)
     assert all("headline" not in s.lower() for s in v)
+
+
+def test_the_exchange_sentence_is_not_a_reversal():
+    # Production 2026-12-08: four of five retried stories failed on exactly
+    # this shape. Taylor received Evans and gave Olave; "for" ends the object.
+    facts = _facts(tom_received="Mike Evans (WR)", tom_given="Chris Olave (WR)")
+    for body in (
+        "Taylor acquired Mike Evans for Chris Olave and never looked back.",
+        "Taylor landed Evans by sending Chris Olave to a contender.",
+        "Avery shipped Mike Evans to Taylor in exchange for Chris Olave.",
+        "Avery sold Evans for Olave at the peak of the market.",
+    ):
+        assert find_violations("Taylor wins the swap", body, facts) == [], body
+
+
+def test_a_reversal_is_still_caught_with_another_player_in_the_sentence():
+    facts = _facts(tom_received="Mike Evans (WR)", tom_given="Chris Olave (WR)")
+    for body in (
+        "Taylor acquired Chris Olave for Mike Evans.",
+        "Taylor acquired Mike Evans and Chris Olave in one move.",
+        "Avery sold Chris Olave for Mike Evans.",
+    ):
+        assert any("reversed direction" in s for s in find_violations("Taylor wins", body, facts)), body
