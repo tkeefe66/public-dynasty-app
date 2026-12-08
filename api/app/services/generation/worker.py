@@ -5,12 +5,13 @@ import json
 import logging
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.db.models import User
 from app.services.generation.candidate_status import completed_candidate_keys
 from app.services.generation.commands import (
     LEASE_SECONDS,
+    REWRITE,
     attention,
     authorize_candidate,
     claim_operation,
@@ -69,6 +70,13 @@ async def automatic_candidates(db, *, rotate=False):
         # A paid narrative is generated once per semantic event. Refreshes,
         # model changes and prompt edits never create a new authorization.
         key = "automatic:" + digest([candidate.subject, candidate.event])
+        # Self-repair closes a story or blurb that failed its content check so
+        # it can be written again; each such closure earns exactly one new key.
+        rewrites = await db.scalar(select(func.count()).select_from(GenerationOperation).where(
+            GenerationOperation.subject == candidate.subject, GenerationOperation.state == "cancelled",
+            GenerationOperation.reason == REWRITE))
+        if rewrites:
+            key += f":rewrite{rewrites}"
         if await db.scalar(select(GenerationOperation.id).where(GenerationOperation.authorization_key == key)):
             if rotate:
                 candidate.eligible_at = 0

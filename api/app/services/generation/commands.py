@@ -31,6 +31,8 @@ UNRESOLVED = ("dispatching", "unknown")
 # still prohibits replacement. Invoice reconciliation cannot grant authority.
 UNRESOLVED_OUTCOMES = (*UNRESOLVED, "abandoned")
 FREE_REFRESH_KINDS = ("refresh", "analyst_refresh")
+# A failed attempt closed by self-repair so the same content can be written again.
+REWRITE = "rewrite_after_failed_check"
 
 
 def failed_data_refresh(job: GenerationOperation) -> bool:

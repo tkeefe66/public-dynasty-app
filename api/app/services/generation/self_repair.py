@@ -25,7 +25,7 @@ from types import SimpleNamespace
 from sqlalchemy import func, select
 
 from app.services.generation import failure_ledger, owner_alert
-from app.services.generation.commands import FREE_REFRESH_KINDS, cancel, require_actor
+from app.services.generation.commands import FREE_REFRESH_KINDS, REWRITE, cancel, require_actor
 from app.services.generation.free_retry import is_free, resume_parked, retry_delay
 from app.services.generation.models import GenerationOperation, stamp
 from app.services.generation.reconnect import job_link, leagues_needing_reconnect, link_state
@@ -136,6 +136,10 @@ async def fresh_attempt(db, job, control, now: int) -> str:
         return "waiting" if await get_monthly_budget(db) > 0 else ""
     await cancel(db, job.id, ACTOR, f"Self-repair: attempt {written} of {MAX_WRITES} failed its content "
                  "check; closing it so the automatic rules can write this again")
+    # The scheduler buys a piece of content once per event and treats any
+    # earlier job, cancelled ones included, as that purchase. This reason is
+    # what tells it this one was closed in order to be written again.
+    job.reason = REWRITE
     return "cleared"
 
 

@@ -141,7 +141,7 @@ def test_a_story_that_failed_its_content_check_is_closed_so_it_can_be_written_ag
     row = job(alert_db, "bad")
     # Closed only: no request, no allowance. The scheduler admits the rewrite.
     assert result["cleared"] == 1 and result["needs_owner"] == {}
-    assert (row.state, row.calls, row.max_calls) == ("cancelled", 2, 2)
+    assert (row.state, row.reason, row.calls, row.max_calls) == ("cancelled", "rewrite_after_failed_check", 2, 2)
     planner._history_memo.clear()
 
 
