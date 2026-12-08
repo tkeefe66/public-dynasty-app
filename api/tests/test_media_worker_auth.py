@@ -126,3 +126,11 @@ async def test_free_worker_recovery_poll_preserves_authenticated_ordinary_claim(
         assert claimed[0]['capability']=='render'
         denied=await client.post('/api/internal/media/recovery-complete',json={'recovery_id':'foreign','generation':1})
         assert denied.status_code==403
+
+
+def test_a_refused_media_step_logs_its_reason(caplog):
+    from app.routes.media_worker import translate
+    from app.services.generation.store import Held
+    with caplog.at_level("WARNING"):
+        assert translate(Held("media_calibration_required")).status_code == 409
+    assert "media worker refused code=media_calibration_required" in caplog.text

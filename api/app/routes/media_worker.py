@@ -1,5 +1,6 @@
 """Bounded media protocol. No worker-selected identities, paths, URLs or publication."""
 import hashlib
+import logging
 import uuid
 from typing import Literal
 
@@ -16,6 +17,8 @@ from app.services.generation.recap_models import RecapAsset
 from app.services.generation.store import Conflict, Held, OwnershipLost
 from app.services.recap_video import workflow as work
 from app.services.recap_video.storage import configured_store
+
+log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/internal/media", tags=["internal-media"])
 MAX_JSON = 40_000
@@ -214,8 +217,12 @@ async def lease(db, body, worker):
 def translate(exc):
     if isinstance(exc, OwnershipLost):
         return HTTPException(403, "Media lease is not current or does not belong to this worker")
+    # The worker's log is not kept, so this line is the only record of why a
+    # media step was refused. A code only, never content.
     if isinstance(exc, Held):
+        log.warning("media worker refused code=%s", exc.code)
         return HTTPException(409, exc.code)
+    log.warning("media worker refused code=conflict detail=%s", str(exc)[:120])
     return HTTPException(409, "Media checkpoint conflicts with saved state")
 
 
