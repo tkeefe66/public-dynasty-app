@@ -97,6 +97,10 @@ def _due(job, now: int, known=None) -> bool:
 
 
 MAX_WRITES = 3
+LIMIT_RECHECK = 86400
+# Why a Weekly Analyst job stopped with nothing left to continue.
+REWRITE_REASONS = ("execution_failed", "attempt_allowance_exhausted", "factual_review_rejected",
+                   "saved_repair_valid_verdict_required")
 
 
 async def fresh_attempt(db, job, control, now: int) -> str:
@@ -118,8 +122,9 @@ async def fresh_attempt(db, job, control, now: int) -> str:
     from app.services.generation.models import ProviderAttempt
     from app.services.generation.planner import HISTORY_AUTO, history_auto
 
+    reasons = REWRITE_REASONS if job.feature == "analyst" else ("execution_failed",)
     if (job.kind != "generation" or job.feature not in HISTORY_AUTO or not job.subject
-            or (job.state, job.reason) != ("needs_attention", "execution_failed")):
+            or job.state != "needs_attention" or job.reason not in reasons):
         return ""
     if json.loads(control.breakers_json).get(job.feature, {}).get("open"):
         return ""
@@ -132,7 +137,10 @@ async def fresh_attempt(db, job, control, now: int) -> str:
         GenerationOperation.subject == job.subject, GenerationOperation.kind == "generation"))
     if written >= MAX_WRITES:
         return ""
-    if not await history_auto(db, job.feature, now):
+    from app.services.generation.planner import history_allowed
+    if not await history_allowed(db, job.series_id, job.feature, json.loads(job.payload_json or "{}"), now):
+        if await history_auto(db, job.feature, now):
+            return ""  # the limit has room, so this is a season that ended: the owner's call
         return "waiting" if await get_monthly_budget(db) > 0 else ""
     await cancel(db, job.id, ACTOR, f"Self-repair: attempt {written} of {MAX_WRITES} failed its content "
                  "check; closing it so the automatic rules can write this again")
@@ -141,6 +149,26 @@ async def fresh_attempt(db, job, control, now: int) -> str:
     # what tells it this one was closed in order to be written again.
     job.reason = REWRITE
     return "cleared"
+
+
+async def after_limit(db, job, now: int) -> str:
+    """A job a spending limit stopped: wait, then continue once there is room.
+
+    Limits reset each month and the owner can raise them. Continuing sends
+    nothing by itself: the same limit is checked again before any request, so
+    a job that still does not fit stops again at no cost. Asked once a day.
+    """
+    if now - job.updated_at < LIMIT_RECHECK:
+        return "waiting"
+    from app.services.generation import administration
+    try:
+        await administration.job_action(db, job.id, SimpleNamespace(action="resume",
+            expected_generation=job.generation, expected_state=job.state,
+            reason="Self-repair: the spending limit may have room again"), ACTOR)
+    except (Held, Conflict):
+        job.updated_at = now
+        return "waiting"
+    return "repaired"
 
 
 async def repair_job(db, job, control, now: int, budget: dict) -> str:
@@ -176,6 +204,12 @@ async def repair_job(db, job, control, now: int, budget: dict) -> str:
         return "repaired"
     guidance = await resolution(db, job)
     action = guidance["action"]
+    if action == "budget":
+        return await after_limit(db, job, now)
+    if action == "replacement" and job.feature == "analyst":
+        # The owner dropped approvals for the Weekly Analyst. A failed recap is
+        # closed and written again under the automatic rules, three times at most.
+        return await fresh_attempt(db, job, control, now) or "owner"
     if action in OWNER_ACTIONS:
         return "owner"
     if guidance.get("dead_end"):

@@ -166,12 +166,17 @@ async def _admission_reason(db, key, snapshot, *, explicit_manual=False):
     season = await db.get(LeagueSeason, snapshot["league_id"])
     latest_year = await db.scalar(select(func.max(LeagueSeason.season)).where(LeagueSeason.series_id == key.series_id))
     if (not series or not series.activated_at or not season or season.series_id != key.series_id
-            or key.season != latest_year or season.season != key.season
-            or snapshot.get("current_period_id", str(season.latest_week)) != key.period_id
+            or key.season != latest_year or season.season != key.season):
+        return "historical_approval_required"
+    if (snapshot.get("current_period_id", str(season.latest_week)) != key.period_id
             or snapshot["week"] < season.latest_week
             or snapshot["week"] <= series.activation_week
             or snapshot.get("eligible_at", 0) <= series.activated_at):
-        return "historical_approval_required"
+        # An earlier week of this season. Its recap is written without asking
+        # while the monthly limit has room; another season never is.
+        from app.services.generation.planner import history_auto
+        if explicit_manual or not await history_auto(db, "analyst"):
+            return "historical_approval_required"
     return ""
 
 

@@ -19,18 +19,21 @@ from app.services.generation.registry import register_entry
 from app.services.generation.store import digest, dump, lock_control
 
 
-# Older stories and blurbs are cheap and are written without asking. Older
-# Weekly Analyst recaps and videos cost far more and stay on approval.
-HISTORY_AUTO = ("trade_story", "gm_rating_blurb", "franchise_blurb")
+# Older content is written without asking, inside the monthly limit. Stories
+# and blurbs are cheap and stop once half the limit is committed. The Weekly
+# Analyst costs far more per week, and its owner asked for the whole season
+# with no approvals, so it may use three quarters. The rest of the limit is
+# kept for the content this month's new games and trades need.
+HISTORY_AUTO = ("trade_story", "gm_rating_blurb", "franchise_blurb", "analyst")
+_KEEP_FREE = {"analyst": 4}  # the limit divided by this is never spent on history
 _history_memo: dict = {}
 
 
 async def history_auto(db, feature, now=None) -> bool:
     """True while old content of this kind may be written without approval.
 
-    It needs a monthly limit to be set, and it stops once half of that limit is
-    committed, so catching up on history can never take the money this month's
-    new content needs.
+    It needs a monthly limit to be set, and it stops once the share of that
+    limit kept for new content is all that is left.
     """
     if feature not in HISTORY_AUTO:
         return False
@@ -38,10 +41,24 @@ async def history_auto(db, feature, now=None) -> bool:
     if _history_memo.get("until", 0) <= now or _history_memo.get("db") != id(db.bind):
         from app.services.generation.recap_budget import _app_balance, _obligations
         app = await _app_balance(db, await _obligations(db), now)
-        cap, left = app["month_microusd"], app["balance"]["remaining_microusd"]
-        _history_memo.update(until=now + 30, db=id(db.bind),
-                             allowed=bool(cap) and left is not None and left * 2 > cap)
-    return _history_memo["allowed"]
+        _history_memo.update(until=now + 30, db=id(db.bind), cap=app["month_microusd"],
+                             left=app["balance"]["remaining_microusd"])
+    cap, left = _history_memo["cap"], _history_memo["left"]
+    return bool(cap) and left is not None and left * _KEEP_FREE.get(feature, 2) > cap
+
+
+async def history_allowed(db, series_id, feature, payload, now=None) -> bool:
+    """history_auto, narrowed for the Weekly Analyst to the season being played.
+
+    Stories and blurbs cover a league's whole past. A recap of a season that
+    ended is a different purchase nobody asked for.
+    """
+    if feature == "analyst":
+        current = await db.scalar(select(func.max(LeagueSeason.season)).where(
+            LeagueSeason.series_id == series_id))
+        if not current or payload.get("season") != current:
+            return False
+    return await history_auto(db, feature, now)
 
 
 async def observe(db, *, series_id, league_id, feature, subject, event, payload):
@@ -69,8 +86,14 @@ async def observe(db, *, series_id, league_id, feature, subject, event, payload)
         row.hold = "historical_approval_required"
     elif ((event_at <= series.activated_at
             or (feature != "trade_story" and week <= series.activation_week))
-            and not await history_auto(db, feature)):
+            and not await history_allowed(db, series_id, feature, payload)):
         row.hold = "historical_approval_required"
+    if feature == "recap_video" and not row.hold:
+        # Earlier weeks get their written recap without asking; a video for one
+        # is a separate, costlier decision and still waits for the owner.
+        current = await db.get(LeagueSeason, league_id)
+        if current and week < current.latest_week:
+            row.hold = "historical_approval_required"
     head = await db.get(ArtifactHead, subject)
     if head and head.hold:
         row.hold = head.hold
@@ -83,7 +106,10 @@ async def observe(db, *, series_id, league_id, feature, subject, event, payload)
         from app.services.generation.candidate_status import (
             replacement_requires_approval,
         )
-        if await replacement_requires_approval(db, subject, event):
+        # A replacement once sent for review stays manual, except where the
+        # owner has dropped approvals for this kind of content altogether.
+        if (await replacement_requires_approval(db, subject, event)
+                and not await history_allowed(db, series_id, feature, payload)):
             row.hold = "manual_approval_required"
     if not row.hold:
         row.eligible_at = stamp()
@@ -140,7 +166,9 @@ async def automatic_eligibility(db, season, feature, payload, now):
         reason = "historical_approval_required"
     else:
         reason = automatic_reason(season, feature, payload, now)
-    if reason == "historical_approval_required" and await history_auto(db, feature, now):
+    waived = ("historical_approval_required",
+              *(("missed_event_approval_required",) if feature == "analyst" else ()))
+    if reason in waived and await history_allowed(db, season.series_id, feature, payload, now):
         return ""
     return reason
 

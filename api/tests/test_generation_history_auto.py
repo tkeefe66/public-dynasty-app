@@ -1,5 +1,6 @@
 """Older stories and blurbs are written without asking; older recaps are not."""
 import pytest
+from sqlalchemy import func, select
 
 from app.repositories.app_settings import set_monthly_budget
 from app.services.generation import planner
@@ -68,4 +69,9 @@ async def test_an_old_story_is_observed_ready_to_write(maker):
         assert (row.hold, row.eligible_at > 0) == ("", True)
         row = await observe(db, series_id="series", league_id="synthetic", feature="analyst",
             subject="old-recap", event="2020:week:01", payload={"event_at": 5, "week": 1})
-        assert row.hold == "historical_approval_required"
+        assert row.hold == "historical_approval_required"  # a season that ended
+        current = await db.scalar(select(func.max(LeagueSeason.season)))
+        row = await observe(db, series_id="series", league_id="synthetic", feature="analyst",
+            subject="this-season", event=f"{current}:week:01",
+            payload={"event_at": 5, "week": 1, "season": current})
+        assert row.hold == ""  # an earlier week of the season being played

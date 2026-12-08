@@ -618,3 +618,61 @@ async def test_unreachable_scoreboard_with_no_stored_inventory_still_stops(maker
     start = int(datetime(2026, 10, 13, 14, tzinfo=timezone.utc).timestamp())
     with pytest.raises(RuntimeError, match="schedule_inventory_unqualified"):
         await collect_recap(free_sources, "synthetic", tmp_path, fence, start)
+
+
+@pytest.mark.asyncio
+async def test_earlier_weeks_nobody_collected_are_picked_up_a_few_at_a_time(maker, tmp_path, enabled, free_sources):
+    # Mutation: collect only the current week, so a season joined late never fills in.
+    from app.repositories.app_settings import set_monthly_budget
+    from app.services.generation import planner
+    from app.services.generation.recap_models import RecapEpisode
+    from app.services.recap_video import collector
+    await seed_job(maker)
+    async with maker.begin() as db:
+        (await db.get(LeagueSeason, "synthetic")).latest_week = 4
+    @asynccontextmanager
+    async def fence():
+        async with maker.begin() as db:
+            yield db
+    async def weeks():
+        async with maker() as db:
+            return sorted((await db.scalars(select(RecapEpisode.period_id))).all())
+    start = int(datetime(2026, 10, 13, 14, tzinfo=timezone.utc).timestamp())
+    planner._history_memo.clear()
+    assert await collector.collect_recap(free_sources, "synthetic", tmp_path, fence, start)
+    assert await weeks() == ["4"]  # no monthly limit: nothing older is touched
+    async with maker.begin() as db:
+        await set_monthly_budget(db, 50.0)
+    planner._history_memo.clear()
+    collector.BACKFILL_PER_PASS = 2
+    try:
+        for step in (1, 2):
+            # An earlier week with no schedule on file is held by itself and
+            # never fails the collection the current week depends on.
+            assert await collector.collect_recap(free_sources, "synthetic", tmp_path, fence, start + step * 40)
+            assert await weeks() == (["2", "3", "4"] if step == 1 else ["1", "2", "3", "4"])
+    finally:
+        collector.BACKFILL_PER_PASS = 3
+        planner._history_memo.clear()
+
+
+@pytest.mark.asyncio
+async def test_a_video_for_an_earlier_week_still_waits_when_its_written_recap_does_not(maker):
+    # Mutation: let the catch-up of written recaps start paid video work for every old week.
+    from app.repositories.app_settings import set_monthly_budget
+    from app.services.generation import planner
+    await seed_job(maker)
+    planner._history_memo.clear()
+    async with maker.begin() as db:
+        (await db.get(LeagueSeason, "synthetic")).latest_week = 4
+        await set_monthly_budget(db, 50.0)
+    planner._history_memo.clear()
+    async with maker.begin() as db:
+        holds = {}
+        for week in (3, 4):
+            row = await planner.observe(db, series_id="series", league_id="synthetic", feature="recap_video",
+                subject=f"recap_video:e{week}", event=str(week),
+                payload={"season": 2026, "week": week, "event_at": planner.stamp() + 10})
+            holds[week] = row.hold
+        assert holds[3] == "historical_approval_required" and holds[4] != "historical_approval_required"
+    planner._history_memo.clear()

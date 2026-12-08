@@ -7,6 +7,8 @@ from app.repositories.app_settings import get_setting, set_monthly_budget
 from app.services.generation import owner_alert, planner
 from app.services.generation.models import stamp
 from app.services.generation.owner_alert import MIN_GAP, maybe_send
+from app.services.generation.commands import REWRITE
+from app.services.generation.models import GenerationOperation
 from app.services.generation.self_repair import MAX_PAID_ATTEMPTS
 
 from tests.test_generation_admin import admin_db as alert_db  # noqa: F401
@@ -111,9 +113,9 @@ def test_old_content_that_used_up_its_attempts_on_the_dropped_approval_runs_agai
     planner._history_memo.clear()
 
 
-def failed_write(maker, ident, subject="trade", settled=True, feature="trade_story"):
+def failed_write(maker, ident, subject="trade", settled=True, feature="trade_story", **extra):
     from app.services.generation.models import ProviderAttempt
-    add(maker, ident, "needs_attention", "execution_failed", calls=2, subject=subject, feature=feature)
+    add(maker, ident, "needs_attention", "execution_failed", calls=2, subject=subject, feature=feature, **extra)
     async def attempts():
         async with maker.begin() as db:
             for stage in (1, 2):
@@ -160,9 +162,8 @@ def test_a_failed_write_is_left_alone_when_rewriting_is_unsafe(alert_db):  # noq
     from app.services.generation.models import GenerationControl
     limit(alert_db, 50.0)
     failed_write(alert_db, "unpaid", subject="a", settled=False)   # an unsettled charge
-    failed_write(alert_db, "recap", subject="b", feature="analyst")  # recaps stay on approval
     assert run_sweep(alert_db)["cleared"] == 0
-    assert {job(alert_db, i).state for i in ("unpaid", "recap")} == {"needs_attention"}
+    assert job(alert_db, "unpaid").state == "needs_attention"
     failed_write(alert_db, "stopped", subject="c")
     async def close():
         async with alert_db.begin() as db:
@@ -171,3 +172,45 @@ def test_a_failed_write_is_left_alone_when_rewriting_is_unsafe(alert_db):  # noq
     asyncio.run(close())
     assert run_sweep(alert_db)["cleared"] == 0 and job(alert_db, "stopped").state == "needs_attention"
     planner._history_memo.clear()
+
+
+def this_season(maker):
+    from sqlalchemy import func, select
+    from app.services.generation.models import LeagueSeason
+    async def run():
+        async with maker() as db:
+            return await db.scalar(select(func.max(LeagueSeason.season)))
+    return asyncio.run(run())
+
+
+def test_a_failed_weekly_recap_is_closed_for_rewriting_instead_of_waiting_for_approval(alert_db):  # noqa: F811
+    # Mutation: keep it on the owner's list, which is where ten of them sat.
+    year = this_season(alert_db)
+    failed_write(alert_db, "recap", subject="a", feature="analyst", payload_json=json.dumps({"season": year, "week": 5}))
+    # A recap of a season that ended is never rewritten by itself.
+    failed_write(alert_db, "ended", subject="b", feature="analyst", payload_json=json.dumps({"season": year - 1, "week": 5}))
+    limit(alert_db, 50.0)
+    result = run_sweep(alert_db)
+    assert result["cleared"] == 1 and result["owner"] == 1
+    assert (job(alert_db, "recap").state, job(alert_db, "recap").reason) == ("cancelled", REWRITE)
+    assert job(alert_db, "ended").state == "needs_attention"
+    planner._history_memo.clear()
+
+
+def test_a_failed_weekly_recap_with_no_monthly_limit_stays_with_the_owner(alert_db):  # noqa: F811
+    # Mutation: rewrite without a limit, and catching up could spend without bound.
+    failed_write(alert_db, "recap", subject="a", feature="analyst",
+                 payload_json=json.dumps({"season": this_season(alert_db), "week": 5}))
+    limit(alert_db, 0.0)
+    assert run_sweep(alert_db)["cleared"] == 0
+    assert job(alert_db, "recap").state == "needs_attention"
+
+
+def test_a_job_stopped_by_a_spending_limit_continues_a_day_later_without_the_owner(alert_db):  # noqa: F811
+    # Mutation: leave it for the owner, so every month's limit strands work for good.
+    add(alert_db, "capped", "held", "legacy_budget_reached", subject="s", feature="trade_story")
+    first = run_sweep(alert_db, later=60)
+    assert first["waiting"] == 1 and first["needs_owner"] == {}
+    assert run_sweep(alert_db, later=2 * 86400)["repaired"] == 1
+    assert job(alert_db, "capped").state == "queued"
+

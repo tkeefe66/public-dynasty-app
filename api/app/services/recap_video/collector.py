@@ -24,6 +24,9 @@ from sleeper_dynasty.api.yahoo import YahooRateLimitError
 log = logging.getLogger(__name__)
 
 
+BACKFILL_PER_PASS = 3
+
+
 async def refresh_player_metadata(client, cache_dir, *, force=False):
     """Free source I/O only; paid script execution reads this shared cache."""
     from sleeper_dynasty.cache import FileCache
@@ -162,6 +165,10 @@ async def _collect_recap(client, league_id, cache_dir, fence, now: int, *, force
             RecapEpisode.league_id == league_id, RecapEpisode.season == season.season,
             RecapEpisode.lifecycle != "complete"))).all())
         due = [r for r in existing if force or r.next_observation_at <= now]
+        known = set((await db.scalars(select(RecapEpisode.period_id).where(
+            RecapEpisode.league_id == league_id, RecapEpisode.season == season.season))).all())
+        from app.services.generation.planner import history_auto
+        catch_up = await history_auto(db, "analyst", now)
     episode_ids = {r.period_id: r.episode_id for r in existing}
     sources = {}
     async def fetch(name, path):
@@ -191,9 +198,10 @@ async def _collect_recap(client, league_id, cache_dir, fence, now: int, *, force
     errors = [f"{name}:{s.get('error', 'invalid_shape')}" for name, s in sources.items() if not s.get("ok")]
     if league and str(league.get("season")) != str(season.season):
         errors.append("league_season_identity_conflict")
-    current_period_id = ""
+    current_period_id, current_week = "", 0
     if state and league and int(state.get("season", 0)) == int(league.get("season", 0)):
         week = min(18, int(state.get("week", 0)) - 1)
+        current_week = week
         if week > 0:
             try:
                 current = scoring_period(week, settings, bracket)
@@ -209,6 +217,21 @@ async def _collect_recap(client, league_id, cache_dir, fence, now: int, *, force
                     log.warning('Yahoo postseason recap unsupported league=%s week=%s; continuing earlier weekly reconciliation', league_id, week)
                 elif str(exc) != "season_finished":
                     errors.append(str(exc))
+        if catch_up:
+            # Earlier weeks of this season nobody collected. Newest first, a
+            # few per pass, so one collection stays small. A week whose rules
+            # cannot be read is skipped, never guessed.
+            added = 0
+            for past in range(week - 1, 0, -1):
+                if added >= BACKFILL_PER_PASS:
+                    break
+                try:
+                    earlier = scoring_period(past, settings, bracket)
+                except ValueError:
+                    continue
+                if earlier["period_id"] not in known and earlier["period_id"] not in periods:
+                    periods[earlier["period_id"]] = earlier
+                    added += 1
     if not isinstance(rosters, list) or not isinstance(users, list):
         errors.append("participant_inventory_unavailable")
     if existing and not periods and not errors:
@@ -307,7 +330,15 @@ async def _collect_recap(client, league_id, cache_dir, fence, now: int, *, force
                     if not store.edition_path(league_id, row.season, row.week).exists():
                         store.save(league_id, edition_from_snapshot(snapshot, generated_at=row.admitted_at or row.observed_at,
                             facts_digest=row.facts_digest))
-        failure.extend(period_errors)
+        if catch_up and period["week"] < current_week:
+            # An earlier week whose own source is missing or disputed is held
+            # by itself. It must not fail the collection the current week's
+            # recap depends on. Errors shared by every week are already counted.
+            own = [e for e in period_errors if e not in errors]
+            if own:
+                log.warning("Recap catch-up week held league=%s week=%s: %s", league_id, period["week"], "; ".join(own))
+        else:
+            failure.extend(period_errors)
     if failure:
         raise RuntimeError("recap_collection_failed: " + "; ".join(dict.fromkeys(failure)))
     return True

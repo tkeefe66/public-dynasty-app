@@ -378,3 +378,31 @@ async def test_immutable_observations_stability_and_rollover(maker):
         s["observed_games"] = []
         await observe_period(db, key, s, 6400)
         assert (await db.get(RecapEpisode, ident)).hold == "schedule_incomplete"
+
+
+@pytest.mark.asyncio
+async def test_an_earlier_week_is_admitted_without_approval_only_while_the_monthly_limit_has_room(maker, enabled_workflow):
+    # Mutation: admit with no limit set, or keep asking once the owner set one.
+    from app.repositories.app_settings import set_monthly_budget
+    from app.services.generation import planner
+    from app.services.generation.models import LeagueSeason
+    from app.services.generation.recap_models import RecapEpisode
+    from app.services.recap_video.contracts import EpisodeKey
+    from app.services.recap_video.readiness import observe_period
+    from tests.test_generation_gateway import seed_job
+    await seed_job(maker)
+    planner._history_memo.clear()
+    async with maker.begin() as db:
+        (await db.get(LeagueSeason, "synthetic")).latest_week = 5
+        key, s = EpisodeKey("series", 2026, "4"), {**snapshot(), "current_period_id": "5"}
+        ident = await observe_period(db, key, s, 1000)
+        await observe_period(db, key, s, 4600)
+        row = await db.get(RecapEpisode, ident)
+        assert row.admitted_at == 0 and row.hold == "historical_approval_required"
+        await set_monthly_budget(db, 50.0)
+    planner._history_memo.clear()
+    async with maker.begin() as db:
+        await observe_period(db, key, s, 8200)
+        row = await db.get(RecapEpisode, ident)
+        assert row.admitted_at == 8200 and (row.lifecycle, row.hold) == ("ready", "")
+    planner._history_memo.clear()
