@@ -168,7 +168,9 @@ from sleeper_dynasty.engine.lineup import (
 # (nothing to compute a start-rate over -- same reading a zero-holes owner
 # gets there); see the gating discussion in the spec's "Decision: do not
 # expect ... K ever populating 'Drafted into' / 'Started'".
-EXCLUDED_SLOTS: set[str] = {"DEF"}
+# Defensive-player slots are excluded for the same reason: the rookie board
+# ranks offence only, so each would read as a hole on every roster.
+EXCLUDED_SLOTS: set[str] = {"DEF", "DL", "LB", "DB", "IDP_FLEX"}
 
 # A rostered player absent from the ECR board needs a value that ranks worse
 # than every real ECR rank (so he never looks like a stud) but is still a

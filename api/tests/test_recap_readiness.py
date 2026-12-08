@@ -414,8 +414,34 @@ def test_a_yahoo_not_active_slot_is_a_bench_slot_and_unknown_slots_are_named(cap
     rosters = [{"roster_id": i, "owner_id": f"owner-{i}"} for i in (1, 2)]
     period = {"phase": "regular", "nfl_weeks": [4], "roster_positions": ["QB", "RB", "BN", "NA", "IR"]}
     assert build_participants(rosters, rows, {"ok": True, "winners": [], "losers": []}, period)["participant_error"] == ""
-    period["roster_positions"] = ["QB", "RB", "DL", "BN"]
+    period["roster_positions"] = ["QB", "RB", "XX", "BN"]
     with caplog.at_level("WARNING"):
         result = build_participants(rosters, rows, {"ok": True, "winners": [], "losers": []}, period)
     assert result["participant_error"] == "roster_positions_unsupported"
-    assert "['DL']" in caplog.text
+    assert "['XX']" in caplog.text
+
+
+def test_defensive_player_slots_are_valid_starting_slots():
+    from app.services.recap_video.periods import build_participants
+    from sleeper_dynasty.engine.lineup import SLOT_ELIGIBILITY
+    rows = snapshot()["scores"]
+    rosters = [{"roster_id": i, "owner_id": f"owner-{i}"} for i in (1, 2)]
+    for slots in (["DL", "LB", "BN"], ["DB", "IDP_FLEX", "BN"]):
+        period = {"phase": "regular", "nfl_weeks": [4], "roster_positions": slots}
+        assert build_participants(rosters, rows, {"ok": True, "winners": [], "losers": []}, period)["participant_error"] == ""
+    assert "LB" in SLOT_ELIGIBILITY["IDP_FLEX"] and "QB" not in SLOT_ELIGIBILITY["IDP_FLEX"]
+
+
+def test_one_ownerless_team_is_paired_with_the_one_member_without_a_team():
+    from app.services.recap_video.collector import pair_detached_owner
+    rosters = [{"roster_id": 1, "owner_id": "a"}, {"roster_id": 2, "owner_id": None, "co_owners": None}]
+    users = [{"user_id": "a"}, {"user_id": "b"}]
+    assert pair_detached_owner(rosters, users)[1]["owner_id"] == "b"
+    assert rosters[1]["owner_id"] is None
+    # Two candidates, or a co-owner who already holds a team, is not one pairing.
+    assert pair_detached_owner(rosters, users + [{"user_id": "c"}]) == rosters
+    shared = [{"roster_id": 1, "owner_id": "a", "co_owners": ["b"]}, {"roster_id": 2, "owner_id": None}]
+    assert pair_detached_owner(shared, users) == shared
+    two = rosters + [{"roster_id": 3, "owner_id": None}]
+    assert pair_detached_owner(two, users) == two
+    assert pair_detached_owner(None, users) is None

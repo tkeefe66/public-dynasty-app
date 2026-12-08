@@ -4,7 +4,7 @@ from __future__ import annotations
 from decimal import Decimal
 import re
 
-from sleeper_dynasty.engine.lineup import SLOT_ELIGIBILITY
+from sleeper_dynasty.engine.lineup import BENCH_SLOTS, SLOT_ELIGIBILITY
 
 
 def coverage_errors(expected: list[str], covered: list[str]) -> list[str]:
@@ -46,7 +46,7 @@ def spoken_decimal(value: str) -> str:
 def _lineup_claims(snapshot, row, week, owner, matchup_ids):
     meta = snapshot.get("player_metadata", {})
     players = meta.get("players", {})
-    slots = [s for s in snapshot.get("roster_positions", []) if s not in ("BN", "IR", "TAXI")]
+    slots = [s for s in snapshot.get("roster_positions", []) if s not in BENCH_SLOTS]
     starters = row.get("starters", [])
     roster = row.get("players", [])
     points = row.get("players_points", {})

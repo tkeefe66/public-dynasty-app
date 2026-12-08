@@ -146,6 +146,25 @@ async def collect_recap(client, league_id, cache_dir, fence, now: int, *, force=
         raise RuntimeError("recap_collection_failed: " + str(exc)) from exc
 
 
+def pair_detached_owner(rosters, users, league_id=""):
+    """Sleeper sometimes drops the link between a team and its manager while
+    keeping both. With exactly one team without an owner and exactly one member
+    without a team there is one possible pairing; anything else is left alone."""
+    if not isinstance(rosters, list) or not isinstance(users, list):
+        return rosters
+    try:
+        loose = [r for r in rosters if not r.get("owner_id")]
+        held = {r.get("owner_id") for r in rosters} | {c for r in rosters for c in r.get("co_owners") or []}
+        free = [u["user_id"] for u in users if u.get("user_id") and u["user_id"] not in held]
+    except (AttributeError, KeyError, TypeError):
+        return rosters
+    if len(loose) != 1 or len(free) != 1:
+        return rosters
+    log.warning("Recap paired ownerless team league=%s roster=%s with its one unattached member",
+                league_id, loose[0].get("roster_id"))
+    return [{**r, "owner_id": free[0]} if r is loose[0] else r for r in rosters]
+
+
 async def _collect_recap(client, league_id, cache_dir, fence, now: int, *, force=False) -> bool:
     """True means workflow handled this league, including held/no-due periods.
 
@@ -188,6 +207,7 @@ async def _collect_recap(client, league_id, cache_dir, fence, now: int, *, force
     league = await fetch("league", f"/league/{league_id}")
     rosters = await fetch("rosters", f"/league/{league_id}/rosters")
     users = await fetch("users", f"/league/{league_id}/users")
+    rosters = pair_detached_owner(rosters, users, league_id)
     winners = await fetch("winners", f"/league/{league_id}/winners_bracket")
     losers = await fetch("losers", f"/league/{league_id}/losers_bracket")
     bracket = {"ok": isinstance(winners, list) and isinstance(losers, list),

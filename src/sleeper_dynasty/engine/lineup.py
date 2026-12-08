@@ -30,6 +30,13 @@ SLOT_ELIGIBILITY: dict[str, set[str]] = {
     "SUPER_FLEX": {"QB", "RB", "WR", "TE"},
     "REC_FLEX": {"WR", "TE"},
     "WRRB_FLEX": {"WR", "RB"},
+    # Individual defensive players. Sleeper files a player under DL/LB/DB in
+    # fantasy_positions; the specific positions are accepted for sources that
+    # only carry those.
+    "DL": {"DL", "DE", "DT"},
+    "LB": {"LB"},
+    "DB": {"DB", "CB", "S"},
+    "IDP_FLEX": {"DL", "DE", "DT", "LB", "DB", "CB", "S"},
 }
 
 # Slots that don't count for scoring.
