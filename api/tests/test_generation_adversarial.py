@@ -220,3 +220,41 @@ async def test_shared_breaker_survives_new_worker_and_blocks_next_subject(maker)
     with pytest.raises(Held,match="feature_breaker_open"):
         await Gateway(maker,transport,epoch="test-epoch").invoke("job",1,1,REQUEST)
     assert transport.sends==0
+
+
+@pytest.mark.asyncio
+async def test_a_blurb_closed_for_rewriting_is_admitted_again_exactly_once(maker):
+    # Mutation: keep one key per event and a failed blurb self-repair closed is
+    # never written again, because the scheduler counts the closed job as bought.
+    from app.services.generation.commands import REWRITE, cancel
+    from app.services.generation.worker import admit_automatic, automatic_candidates
+    await seed_job(maker)
+    async with maker.begin() as db:
+        (await db.get(GenerationPolicy, "app")).value_json = dump({"paused": False,
+            "features": {"gm_rating_blurb": {"mode": "automatic"}}})
+        (await db.get(LeagueSeason, "synthetic")).latest_week = 2
+        payload = {"facts": {}, "season": 2026, "week": 2, "event_at": stamp()}
+        db.add(GenerationCandidate(key="again", series_id="series", league_id="synthetic",
+            feature="gm_rating_blurb", subject="blurb", event="week:2",
+            payload_json=dump(payload), digest=digest(payload), eligible_at=stamp() - 200))
+    await admit_automatic(maker)
+    async def jobs():
+        async with maker() as db:
+            return (await db.scalars(select(GenerationOperation).where(
+                GenerationOperation.subject == "blurb").order_by(GenerationOperation.created_at))).all()
+    first = (await jobs())[0]
+    async with maker.begin() as db:
+        await cancel(db, first.id, "owner", "not wanted")   # an owner's cancel stays cancelled
+        (await db.get(GenerationCandidate, "again")).eligible_at = stamp() - 200
+    await admit_automatic(maker)
+    assert len(await jobs()) == 1
+    async with maker.begin() as db:
+        (await db.get(GenerationOperation, first.id)).reason = REWRITE
+        (await db.get(GenerationCandidate, "again")).eligible_at = stamp() - 200
+    await admit_automatic(maker)
+    rows = await jobs()
+    assert [row.state for row in rows] == ["cancelled", "queued"]
+    assert rows[1].authorization_key == rows[0].authorization_key + ":rewrite1"
+    async with maker.begin() as db:
+        (await db.get(GenerationCandidate, "again")).eligible_at = stamp() - 200
+        assert not [c for c, _ in await automatic_candidates(db) if c.key == "again"]

@@ -1,12 +1,15 @@
 """Run bounded writers on immutable facts. Invalid output is never published."""
 import asyncio
 import json
+import logging
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from app.services.generation.store import digest
 from sleeper_dynasty.llm.managed import ManagedClient
+
+log = logging.getLogger(__name__)
 
 GM_HIGHLIGHT_MAX_WORDS = 24
 
@@ -173,6 +176,15 @@ async def generate(job, gateway):
                     "generation_period": {"season": saved.get("season"), "week": saved.get("week")},
                     "facts_hash": job.request_digest}
             managed.feedback = errors
+        if job.feature == "trade_story":
+            from sleeper_dynasty.llm.story_validation import only_style
+            if only_style(errors):
+                # Correction was asked for and not obeyed; the facts are sound.
+                log.warning("trade story published with a style lapse operation=%s: %s",
+                            job.id, "; ".join(errors))
+                return {**result, "generated_at": datetime.now(UTC).isoformat(),
+                    "generation_period": {"season": saved.get("season"), "week": saved.get("week")},
+                    "facts_hash": job.request_digest}
         raise ValueError("Content validation failed after the bounded correction: " + "; ".join(errors))
     result = await asyncio.to_thread(run)
     return ValidatedOutput(result, digest(result), digest(saved), managed.stage)

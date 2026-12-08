@@ -139,7 +139,8 @@ async def resolution(db, job):
     if job.reason in ("worker_shutdown", "publication_failed", "provider_outcome_unknown", "resume_review_required", "manual_only", "feature_paused", "app_paused") and not resume_block:
         remaining = max(0, job.max_calls - job.calls)
         return result("resume", "Ready to continue", "Continue using the saved progress and the original request allowance. The app checks permissions and request status again before proceeding.", f"Up to {remaining} additional AI requests within the original allowance.")
-    return result("support", "Requires an app fix", "The app could not safely determine a retry that would resolve this issue. Copy the issue details and paste them into your Codex chat. You can also cancel this work if you no longer want it.")
+    return result("support", "Requires an app fix", "The app could not safely determine a retry that would resolve this issue. Copy the issue details and paste them into your Codex chat. You can also cancel this work if you no longer want it.",
+        dead_end=True)
 
 
 async def prepare_replacement(db, job_id, body, actor):
