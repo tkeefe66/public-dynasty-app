@@ -285,6 +285,29 @@ async def repair_job(db, job, control, now: int, budget: dict) -> str:
     return "repaired"
 
 
+async def log_unpriced(db, job_id: str):
+    """Say which part of a response the app could not price, never its content.
+
+    A request whose price is unknown stays with the owner, because guessing a
+    charge is how a spending limit stops meaning anything. The cause is always
+    a field the price rules do not know, and nothing recorded which one.
+    """
+    from app.services.generation.models import ProviderAttempt
+    rows = (await db.scalars(select(ProviderAttempt).where(
+        ProviderAttempt.operation_id == job_id, ProviderAttempt.cost_microusd.is_(None)))).all()
+    for row in rows:
+        try:
+            usage = json.loads(row.usage_json or "{}")
+            body = json.loads(json.loads(row.receipt_json or "{}").get("body") or "{}")
+        except (ValueError, TypeError, AttributeError):
+            usage, body = {}, {}
+        simple = {k: v for k, v in usage.items() if isinstance(v, (str, int, float, bool)) or v is None}
+        nested = {k: sorted(v) for k, v in usage.items() if isinstance(v, dict)}
+        log.warning("unpriced request operation=%s attempt=%s asked_model=%s answered_model=%s "
+                    "status=%s usage=%s nested=%s", job_id, row.id, row.model,
+                    body.get("model") if isinstance(body, dict) else None, row.status_code, simple, nested)
+
+
 _reported: set = set()
 
 
@@ -318,6 +341,8 @@ async def sweep(db, now: int | None = None) -> dict:
                 log.info("self-repair owner operation=%s kind=%s feature=%s league=%s was=%s/%s "
                          "retries=%s fingerprint=%s", ident, job.kind, job.feature, job.league_id,
                          *before, job.retry_count, job.failure_fingerprint)
+                if before[1] == "pricing_unknown":
+                    await log_unpriced(db, ident)
         if outcome in ("repaired", "cleared"):
             log.info("self-repair %s operation=%s kind=%s feature=%s was=%s/%s",
                      outcome, ident, job.kind, job.feature, *before)

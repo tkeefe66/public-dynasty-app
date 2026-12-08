@@ -160,3 +160,25 @@ def test_only_style_separates_house_style_from_a_wrong_fact():
     wrong = find_violations("Taylor wins", "Taylor sold Mike Evans. Bet on the aging receiver.", facts)
     assert style and only_style(style)
     assert not only_style(wrong) and not only_style([])
+
+
+def test_a_reversal_quotes_the_phrase_that_tripped_it():
+    # Two more stories failed on 2026-12-08 and nothing recorded which sentence.
+    facts = _facts(tom_received="Mike Evans (WR)", tom_given="Chris Olave (WR)")
+    found = find_violations("Taylor wins", "Somehow Taylor also landed Chris Olave here.", facts)
+    assert len(found) == 1 and '("Taylor also landed Chris Olave")' in found[0]
+
+
+def test_a_new_clause_after_the_verb_is_not_the_verbs_object():
+    facts = _facts(tom_received="Mike Evans (WR)", tom_given="Chris Olave (WR)")
+    for body in (
+        "Taylor acquired a star because Chris Olave had stalled.",
+        "What Taylor landed cost Chris Olave and nothing more.",
+        "Taylor added Evans since Olave was never going to start.",
+    ):
+        assert find_violations("Taylor wins the swap", body, facts) == [], body
+
+
+def test_a_player_on_both_halves_of_one_side_has_no_direction_to_reverse():
+    facts = _facts(tom_received="Mike Evans (WR) · Chris Olave (WR)", tom_given="Chris Olave (WR)")
+    assert find_violations("Taylor wins", "Taylor acquired Chris Olave again.", facts) == []

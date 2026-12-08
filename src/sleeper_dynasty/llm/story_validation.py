@@ -83,7 +83,8 @@ _EPITHET = re.compile(
 _OBJECT_ENDS = (
     r"for|from|to|by|with|in|at|as|while|after|before|when|without|instead|than|"
     r"via|but|then|who|which|that|sending|giving|trading|shipping|moving|losing|"
-    r"surrendering|dealing|swapping|flipping"
+    r"surrendering|dealing|swapping|flipping|because|since|once|so|if|though|"
+    r"although|cost|costs|costing|meant|required|plus|versus|vs|over|against"
 )
 
 _PICK_RE = re.compile(r"\bpick\b", re.I)
@@ -116,8 +117,8 @@ def _name_variants(name: str) -> list[str]:
     return variants
 
 
-def _subject_did(text: str, owner: str, verbs: str, name: str) -> bool:
-    """True if `owner` is the subject tying a verb in `verbs` to `name`.
+def _subject_did(text: str, owner: str, verbs: str, name: str) -> str:
+    """The phrase in which `owner` is the subject tying a verb in `verbs` to `name`, or "".
 
     Anchoring on the owner name as the subject is what keeps this precise: the
     same verb+player is *correct* for the other side ("Avery shipped Mike Evans"
@@ -131,9 +132,10 @@ def _subject_did(text: str, owner: str, verbs: str, name: str) -> bool:
         pat = re.compile(
             rf"\b{re.escape(owner)}\b(?!['’]s)(?:\s+\w+){{0,3}}?\s+"
             rf"(?:{verbs})\b(?:\s+(?!(?:{_OBJECT_ENDS})\b)\w+){{0,4}}?\s+{re.escape(variant)}\b", re.I)
-        if pat.search(text):
-            return True
-    return False
+        found = pat.search(text)
+        if found:
+            return " ".join(found.group(0).split())
+    return ""
 
 
 _STYLE = ("bare positional epithet", "headline too long")
@@ -157,16 +159,25 @@ def find_violations(verdict: str, body: str, facts: TradeStoryFacts) -> list[str
     # 1. Reversed trade direction -- the recurring bug.
     for side in facts.sides:
         owner = side.get("owner_name", side.get("user_id", "?"))
-        for name in _player_names(side.get("received_summary", "")):
-            if _subject_did(text, owner, _SOLD_VERBS, name):
+        received = _player_names(side.get("received_summary", ""))
+        given = _player_names(side.get("given_summary", ""))
+        # A player listed on both halves of one side has no single direction
+        # here, so no sentence about him can be called reversed.
+        both = set(received) & set(given)
+        # The quoted phrase is what lets the correction find the sentence, and
+        # what lets a person tell a wrong story from a wrong check.
+        for name in received:
+            phrase = name not in both and _subject_did(text, owner, _SOLD_VERBS, name)
+            if phrase:
                 violations.append(
                     f"reversed direction: {owner} RECEIVED {name} but the story "
-                    f"says they sold/gave him")
-        for name in _player_names(side.get("given_summary", "")):
-            if _subject_did(text, owner, _BOUGHT_VERBS, name):
+                    f"says they sold/gave him (\"{phrase}\")")
+        for name in given:
+            phrase = name not in both and _subject_did(text, owner, _BOUGHT_VERBS, name)
+            if phrase:
                 violations.append(
                     f"reversed direction: {owner} GAVE {name} but the story says "
-                    f"they acquired him")
+                    f"they acquired him (\"{phrase}\")")
 
     # 2. Bare positional epithet (the vector that produces reversals).
     m = _EPITHET.search(text)

@@ -214,3 +214,21 @@ def test_a_job_stopped_by_a_spending_limit_continues_a_day_later_without_the_own
     assert run_sweep(alert_db, later=2 * 86400)["repaired"] == 1
     assert job(alert_db, "capped").state == "queued"
 
+
+
+def test_a_request_with_no_known_price_logs_what_could_not_be_priced_and_no_content(alert_db, caplog):  # noqa: F811
+    # Mutation: log nothing, and the one field the price rules lack stays unknown for good.
+    from app.services.generation.models import ProviderAttempt
+    add(alert_db, "odd", "needs_attention", "pricing_unknown", calls=1, feature="gm_rating_blurb")
+    async def attempt():
+        async with alert_db.begin() as db:
+            db.add(ProviderAttempt(operation_id="odd", stage=1, generation=1, request_digest="d", request_json="{}",
+                model="m", state="succeeded", usage_json=json.dumps({"input_tokens": 9, "new_field": {"a": 1}}),
+                receipt_json=json.dumps({"status": 200, "headers": {},
+                    "body": json.dumps({"model": "m-2", "content": [{"text": "private prose"}]})})))
+    asyncio.run(attempt())
+    with caplog.at_level("WARNING"):
+        assert run_sweep(alert_db)["owner"] == 1
+    line = next(r.getMessage() for r in caplog.records if "unpriced request" in r.getMessage())
+    assert "answered_model=m-2" in line and "'input_tokens': 9" in line and "'new_field': ['a']" in line
+    assert "private prose" not in line
