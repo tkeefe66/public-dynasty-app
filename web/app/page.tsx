@@ -69,6 +69,21 @@ export default async function HomePage() {
           />
         )}
 
+        {leagues.some((lg) => lg.needs_reconnect) && (
+          <StateMessage
+            className="mt-8"
+            tone="negative"
+            kicker="Yahoo sign-in needed"
+            headline="A league marked Reconnect has lost its Yahoo sign-in."
+            body="Its pages still show the last saved data, but nothing new arrives until you sign in to Yahoo again."
+            action={
+              <Button as="link" href="/leagues/add?provider=yahoo" className="inline-block px-3 py-2">
+                Reconnect Yahoo
+              </Button>
+            }
+          />
+        )}
+
         {leagues.length > 0 && (
           /* A ledger: Panel is a solid ground, so every row draws its own
              `--rule` hairline — the Link carries one for the entry boundary,

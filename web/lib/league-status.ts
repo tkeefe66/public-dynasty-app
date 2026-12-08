@@ -1,7 +1,8 @@
 import type { MyLeague } from "./api";
 
 /** Availability alone must never claim that a refresh is running. */
-export function leagueStatus(league: Pick<MyLeague, "warm" | "refresh_job">): string {
+export function leagueStatus(league: Pick<MyLeague, "warm" | "refresh_job" | "needs_reconnect">): string {
+  if (league.needs_reconnect) return "Reconnect";
   if (league.refresh_job?.state === "queued" && league.refresh_job.reason === "yahoo_rate_limited") {
     return "Yahoo cooldown · auto-retry";
   }

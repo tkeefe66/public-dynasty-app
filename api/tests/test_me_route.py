@@ -193,3 +193,28 @@ def test_per_user_cap_enforced(client, monkeypatch):
     assert "limit" in over.json()["detail"].lower()
     # The cap does not block re-adding an already-imported league.
     assert client.post("/api/me/leagues", json={"league_id": "L1"}).status_code == 201
+
+
+def test_a_yahoo_league_nobody_can_read_is_flagged_and_clears_when_reconnected(client, maker):
+    # Mutation: flag Sleeper leagues, or keep the flag after a member's sign-in works again.
+    from app.db.models import LeagueMembership, YahooConnection, YahooLeagueGrant
+
+    async def seed():
+        async with maker.begin() as db:
+            db.add_all([LeagueMembership(user_id="u1", league_id="470.l.1", league_name="Yahoo one"),
+                        LeagueMembership(user_id="u1", league_id="12345", league_name="Sleeper one"),
+                        YahooConnection(user_id="u1", generation="g", sealed_tokens="x", expires_at=0,
+                                        status="reconnect"),
+                        YahooLeagueGrant(user_id="u1", league_id="470.l.1", generation="g")])
+
+    asyncio.run(seed())
+    flags = {row["league_id"]: row["needs_reconnect"] for row in client.get("/api/me/leagues").json()}
+    assert flags == {"470.l.1": True, "12345": False}
+
+    async def heal():
+        async with maker.begin() as db:
+            (await db.get(YahooConnection, "u1")).status = "connected"
+
+    asyncio.run(heal())
+    assert not any(row["needs_reconnect"] for row in client.get("/api/me/leagues").json())
+

@@ -152,3 +152,18 @@ def test_a_job_that_only_stopped_at_a_safety_stop_is_never_judged_hopeless(ledge
     asyncio.run(teach())
     assert run_sweep(ledger_db)["repaired"] == 1
     assert job(ledger_db, "gated").state == "queued"
+
+
+def test_a_job_waiting_on_its_yahoo_proof_of_access_is_never_judged_hopeless(ledger_db):  # noqa: F811
+    # Production 2026-12-08: two blurbs were resumed six times before the job
+    # learned to renew its own proof, and were then left for the owner although
+    # the owner's Yahoo sign-in was connected the whole time.
+    add(ledger_db, "proof", "held", "provider_grant_changed")
+    async def teach():
+        async with ledger_db.begin() as db:
+            row = await failure_ledger.for_job(db, await db.get(GenerationOperation, "proof"))
+            row.repairs_tried, row.repairs_worked = HOPELESS_AFTER + 3, 0
+    asyncio.run(teach())
+    assert run_sweep(ledger_db)["repaired"] == 1
+    assert job(ledger_db, "proof").state == "queued"
+

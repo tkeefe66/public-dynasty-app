@@ -43,6 +43,23 @@ async def job_link(db, job) -> str:
     return "ok" if generation == job.connection_generation else "rebind"
 
 
+async def needs_reconnect(db, user, league_ids) -> set[str]:
+    """The Yahoo leagues among these that this person should sign in again for.
+
+    A league nobody can read, or, for the app owner, one their own sign-in no
+    longer covers: automatic writing runs under the owner's sign-in only.
+    """
+    yahoo = [key for key in league_ids if ".l." in key]
+    if not yahoo:
+        return set()
+    out = {row["league_id"] for row in await leagues_needing_reconnect(db)} & set(yahoo)
+    if user.is_admin:
+        for key in yahoo:
+            if (await link_state(db, user.id, key))[0] != "ok":
+                out.add(key)
+    return out
+
+
 async def leagues_needing_reconnect(db) -> list[dict]:
     rows = (await db.execute(select(LeagueMembership, User).join(
         User, User.id == LeagueMembership.user_id).where(

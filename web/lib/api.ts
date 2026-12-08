@@ -217,6 +217,8 @@ export interface MyLeague {
   warm: boolean;
   /** Optional during rolling deploys; missing means no job status is known. */
   refresh_job?: Pick<RefreshJob, "id" | "state" | "reason"> | null;
+  /** A Yahoo league this person must sign in to Yahoo again for. */
+  needs_reconnect?: boolean;
   sleeper_roster_id: number | null;
   added_at: string;
 }

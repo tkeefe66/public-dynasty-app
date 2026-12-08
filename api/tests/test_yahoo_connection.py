@@ -332,6 +332,59 @@ def test_provider_errors_are_redacted_and_revocation_persists(
     asyncio.run(run())
 
 
+def test_a_refused_sign_in_is_tried_again_later_and_recovers(maker, configured, monkeypatch):
+    # Mutation: treat one refusal as final, or ask Yahoo on every read.
+    from app.db.models import YahooConnection
+    from app.services import yahoo_connection as yc
+
+    calls, answer = [], {"status": 400}
+
+    def upstream(req):
+        calls.append(req)
+        if answer["status"] != 200:
+            return httpx.Response(answer["status"], json={"error": "invalid_grant"})
+        return httpx.Response(200, json={"access_token": "new", "expires_in": 3600})
+
+    monkeypatch.setattr(yc, "oauth_client",
+        lambda: httpx.AsyncClient(transport=httpx.MockTransport(upstream)))
+
+    async def run():
+        async with maker() as db:
+            db.add(User(id="u1", google_sub="g1", email="a@test"))
+            await db.flush()
+            db.add(YahooConnection(user_id="u1", generation="gen1", expires_at=0, status="connected",
+                sealed_tokens=yc.seal("u1", "tokens", {"access_token": "old", "refresh_token": "original"})))
+            await db.commit()
+            service = yc.YahooConnectionService(db)
+            with pytest.raises(HTTPException):
+                await service.access_token("u1")
+            # Inside the wait Yahoo is not asked again.
+            with pytest.raises(HTTPException) as early:
+                await service.access_token("u1")
+            assert early.value.status_code == 409 and len(calls) == 1
+            row = await db.get(YahooConnection, "u1")
+            assert row.status == "reconnect" and row.expires_at > time.time()
+            # Still refused after the wait: it stays lost and waits again.
+            row.expires_at = 0
+            await db.commit()
+            with pytest.raises(HTTPException):
+                await service.access_token("u1")
+            assert len(calls) == 2
+            row = await db.get(YahooConnection, "u1", populate_existing=True)
+            assert row.status == "reconnect" and row.expires_at > time.time()
+            # Yahoo accepts the same saved sign-in: connected again, same generation.
+            row.expires_at = 0
+            await db.commit()
+            answer["status"] = 200
+            assert await service.access_token("u1") == "new"
+        async with maker() as db:
+            row = await db.get(YahooConnection, "u1")
+            assert (row.status, row.generation) == ("connected", "gen1")
+            assert yc.unseal("u1", "tokens", row.sealed_tokens)["refresh_token"] == "original"
+
+    asyncio.run(run())
+
+
 def test_discovery_uses_real_envelope_and_verified_grants(
     maker, configured, monkeypatch
 ):

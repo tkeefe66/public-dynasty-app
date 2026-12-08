@@ -88,6 +88,8 @@ class MyLeague(BaseModel):
     season: int | None = None
     warm: bool
     refresh_job: MyLeagueRefresh | None = None
+    # A Yahoo league this person must sign in to Yahoo again for.
+    needs_reconnect: bool = False
     sleeper_roster_id: int | None = None
     added_at: str
 
@@ -215,6 +217,9 @@ async def my_leagues(
     """The current user's leagues, cache availability, and actual refresh state."""
     rows = await memberships.list_for_user(db, user.id)
     refresh_jobs = await _latest_refresh_jobs(db, [m.league_id for m in rows])
+    from app.services.generation.reconnect import needs_reconnect
+
+    lost = await needs_reconnect(db, user, [m.league_id for m in rows])
     cache = ChainCache(cache_dir=_cache_dir())
     out: list[MyLeague] = []
     for m in rows:
@@ -246,6 +251,7 @@ async def my_leagues(
                 season=season,
                 warm=entry is not None,
                 refresh_job=refresh_jobs.get(m.league_id),
+                needs_reconnect=m.league_id in lost,
                 sleeper_roster_id=m.sleeper_roster_id,
                 added_at=m.added_at.isoformat(),
             )

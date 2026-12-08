@@ -92,6 +92,19 @@ def unseal(user_id: str, purpose: str, value: str) -> dict:
         ) from None
 
 
+RETRY_REFUSED_AFTER = 900
+
+
+def mark_refused(row):
+    """Record that Yahoo refused this sign-in, and when to ask again.
+
+    A refused sign-in has no use for its access-token expiry, so that column
+    holds the next time the saved sign-in may be tried.
+    """
+    row.status = "reconnect"
+    row.expires_at = int(time.time()) + RETRY_REFUSED_AFTER
+
+
 def oauth_client():
     return httpx.AsyncClient(timeout=20, follow_redirects=False)
 
@@ -259,10 +272,17 @@ class YahooConnectionService:
         require_config()
         await self._lock(user_id)
         row = await self.db.get(YahooConnection, user_id, populate_existing=True)
-        if row is None or row.status != "connected":
+        if row is None or row.status not in ("connected", "reconnect"):
             raise HTTPException(409, "Connect Yahoo to access this league.")
+        if row.status == "reconnect":
+            # One refusal is not proof the sign-in is gone: Yahoo also refuses
+            # during its own outages. Keep the saved sign-in and ask again
+            # later; a real removal keeps being refused and stays here.
+            if row.expires_at > time.time():
+                raise HTTPException(409, "Connect Yahoo to access this league.")
+            log.info("Yahoo sign-in retry for user %s", user_id)
         tokens = unseal(user_id, "tokens", row.sealed_tokens)
-        if row.expires_at > time.time() + 120:
+        if row.status == "connected" and row.expires_at > time.time() + 120:
             return tokens["access_token"]
         try:
             refreshed = await exchange(
@@ -273,10 +293,12 @@ class YahooConnectionService:
             )
         except HTTPException as exc:
             if exc.status_code == 409:
-                row.status = "reconnect"
+                mark_refused(row)
                 await self.db.commit()
             raise
         refreshed.setdefault("refresh_token", tokens["refresh_token"])
+        if row.status == "reconnect":
+            log.info("Yahoo sign-in recovered by itself for user %s", user_id)
         self._set_tokens(row, refreshed)
         # A later API error must not roll back a refresh-token rotation.
         await self.db.commit()

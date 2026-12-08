@@ -80,7 +80,9 @@ async def discover(db, user_id) -> list[dict]:
                 }
             )
     except YahooAuthenticationError:
-        connection.status = "reconnect"
+        from app.services.yahoo_connection import mark_refused
+
+        mark_refused(connection)
         await db.commit()
         raise HTTPException(
             409, "Yahoo refused access. Reconnect Yahoo and approve read access."

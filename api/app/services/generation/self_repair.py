@@ -218,7 +218,9 @@ async def repair_job(db, job, control, now: int, budget: dict) -> str:
     # every resume while the gate was shut counted as a repair that never
     # worked, so thirteen stories were judged a bug and left for the owner
     # after their stop had reopened, with no button anywhere to free them.
-    gated = job.reason in GATES
+    # The same holds for the short Yahoo proof of access: the job renews it
+    # when it runs, so stops that happened before that worked prove nothing.
+    gated = job.reason in GATES or job.reason == "provider_grant_changed"
     if failure_ledger.hopeless(known, job) and not forgiven and not gated:
         # Repairs have never fixed this failure: it is a bug, not bad luck.
         return "owner"
