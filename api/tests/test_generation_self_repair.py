@@ -236,3 +236,16 @@ def test_a_free_import_stuck_on_a_lost_sign_in_is_closed_so_the_next_one_can_sta
         league_id=YAHOO, max_calls=0, connection_generation="old")
     result = run_sweep(repair_db)
     assert (job(repair_db, "import").state, result["cleared"]) == ("cancelled", 1)
+
+
+def test_a_job_left_for_the_owner_logs_its_reason_once(repair_db, caplog):  # noqa: F811
+    # The alert email groups jobs; this line is how a review reads each one.
+    from app.services.generation import self_repair
+    self_repair._reported.clear()
+    add(repair_db, "stuck", "held", "worker_shutdown", retry_count=MAX_PAID_ATTEMPTS)
+    with caplog.at_level("INFO", logger=self_repair.log.name):
+        run_sweep(repair_db)
+        run_sweep(repair_db)
+    lines = [r.getMessage() for r in caplog.records if "self-repair owner" in r.getMessage()]
+    assert len(lines) == 1
+    assert "operation=stuck" in lines[0] and "was=held/worker_shutdown" in lines[0]
