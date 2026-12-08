@@ -185,3 +185,36 @@ def test_six_call_recap_reserves_both_repairs_below_existing_episode_cap():
     assert sum(row["max_microusd"] for row in plan) < 5_000_000
     with pytest.raises(ValueError):
         Policy.model_validate({"features": {"recap_video": {"max_calls": 6}}})
+
+
+@pytest.mark.asyncio
+async def test_a_verified_league_with_a_member_switches_on_by_itself(maker):
+    from types import SimpleNamespace
+
+    from app.db.models import LeagueMembership, User
+    from app.services.generation.models import LeagueSeries
+    from app.services.generation.registry import activate_verified, register_entry
+    caps = {"format": "redraft", "future_picks": False,
+            "roster_continuity": False, "multiyear_history": False}
+    def entry(lid, capabilities):
+        return SimpleNamespace(league_id=lid, chain=[{"league_id": lid, "season": 2026,
+            "format_verified": True}], capabilities=capabilities,
+            league_name_by_id={lid: lid}, league_season_by_id={}, week_recap={})
+    async with maker.begin() as db:
+        ready = await register_entry(db, entry("ready", caps), verified=True)
+        empty = await register_entry(db, entry("nobody", caps), verified=True)
+        unproven = await register_entry(db, entry("unproven", {}), verified=True)
+        paused = await register_entry(db, entry("paused", caps), verified=True)
+        (await db.get(LeagueSeries, paused.series_id)).hold = "owner_paused"
+        user = User(email="m@example.com", google_sub="g-member")
+        db.add(user)
+        await db.flush()
+        for lid in ("ready", "unproven", "paused"):
+            db.add(LeagueMembership(user_id=user.id, league_id=lid))
+    async with maker.begin() as db:
+        assert await activate_verified(db) == [ready.series_id]
+        on = await db.get(LeagueSeries, ready.series_id)
+        assert (on.lifecycle, on.hold, on.profile) == ("active", "", "redraft") and on.activated_at
+        for other in (empty, unproven, paused):
+            assert (await db.get(LeagueSeries, other.series_id)).lifecycle == "pending_verification"
+        assert await activate_verified(db) == []

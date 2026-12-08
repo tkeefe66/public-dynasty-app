@@ -406,3 +406,16 @@ async def test_an_earlier_week_is_admitted_without_approval_only_while_the_month
         row = await db.get(RecapEpisode, ident)
         assert row.admitted_at == 8200 and (row.lifecycle, row.hold) == ("ready", "")
     planner._history_memo.clear()
+
+
+def test_a_yahoo_not_active_slot_is_a_bench_slot_and_unknown_slots_are_named(caplog):
+    from app.services.recap_video.periods import build_participants
+    rows = snapshot()["scores"]
+    rosters = [{"roster_id": i, "owner_id": f"owner-{i}"} for i in (1, 2)]
+    period = {"phase": "regular", "nfl_weeks": [4], "roster_positions": ["QB", "RB", "BN", "NA", "IR"]}
+    assert build_participants(rosters, rows, {"ok": True, "winners": [], "losers": []}, period)["participant_error"] == ""
+    period["roster_positions"] = ["QB", "RB", "DL", "BN"]
+    with caplog.at_level("WARNING"):
+        result = build_participants(rosters, rows, {"ok": True, "winners": [], "losers": []}, period)
+    assert result["participant_error"] == "roster_positions_unsupported"
+    assert "['DL']" in caplog.text

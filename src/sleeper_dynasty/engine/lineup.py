@@ -33,7 +33,8 @@ SLOT_ELIGIBILITY: dict[str, set[str]] = {
 }
 
 # Slots that don't count for scoring.
-BENCH_SLOTS: set[str] = {"BN", "IR", "TAXI"}
+# "NA" is Yahoo's not-active slot: a player parked there never scores.
+BENCH_SLOTS: set[str] = {"BN", "IR", "TAXI", "NA"}
 
 
 def solve_optimal_lineup(

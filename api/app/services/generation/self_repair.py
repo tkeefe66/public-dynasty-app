@@ -315,6 +315,9 @@ async def sweep(db, now: int | None = None) -> dict:
     now = stamp() if now is None else now
     control = await lock_control(db)
     probed = await probe_breakers(db, control, now)
+    from app.services.generation.registry import activate_verified
+    for series_id in await activate_verified(db):
+        log.info("self-repair switched on league series=%s", series_id)
     jobs = (await db.scalars(select(GenerationOperation).where(
         GenerationOperation.state.in_(("held", "needs_attention")))
         .order_by(GenerationOperation.created_at).limit(200))).all()

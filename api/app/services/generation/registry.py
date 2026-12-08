@@ -215,3 +215,34 @@ async def set_series(db, series_id, *, expected_revision, lifecycle, profile,
     audit(db, actor, "series_saved", series_id, reason, before,
           {"lifecycle": lifecycle, "profile": profile, "hold": series.hold})
     return series
+
+
+async def activate_verified(db) -> list[str]:
+    """Switch on every league that already meets the conditions the admin's own
+    Activate button checks, so a new league never waits for a click. A league
+    held for a conflict, retired, or missing its evidence is left alone."""
+    from app.db.models import LeagueMembership
+    done = []
+    rows = (await db.scalars(select(LeagueSeries).where(
+        LeagueSeries.lifecycle == "pending_verification",
+        LeagueSeries.hold.in_(("", "activation_required"))))).all()
+    for series in rows:
+        current = await db.scalar(select(LeagueSeason).where(LeagueSeason.series_id == series.id)
+            .order_by(LeagueSeason.season.desc()).limit(1))
+        caps = paid_capabilities(json.loads(current.capabilities_json)) if current else None
+        if not current or not current.verified_at or not caps or not await db.scalar(
+                select(LeagueMembership.id).where(LeagueMembership.league_id == current.league_id).limit(1)):
+            continue
+        before = {"lifecycle": series.lifecycle, "profile": series.profile, "hold": series.hold}
+        series.lifecycle, series.hold = "active", ""
+        series.profile = series.profile or caps["format"]
+        series.revision += 1
+        # Same rule as the button: work that piled up before today is history,
+        # so it is paced by the history share of the monthly limit.
+        from app.services.generation.administration import hold_backlog
+        await hold_backlog(db, [series.id])
+        audit(db, "self-repair", "series_activated", series.id,
+              "Verified league with a member switched on without waiting for the owner", before,
+              {"lifecycle": "active", "profile": series.profile, "hold": ""})
+        done.append(series.id)
+    return done

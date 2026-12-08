@@ -1,6 +1,7 @@
 """Scoring periods and full roster/bracket coverage; no guessed pairings."""
 from __future__ import annotations
 
+import logging
 from collections import defaultdict
 from copy import deepcopy
 from datetime import date, datetime, time, timedelta
@@ -9,6 +10,8 @@ from zoneinfo import ZoneInfo
 
 from sleeper_dynasty.engine.playoff_phase import weeks_for_round
 from sleeper_dynasty.engine.lineup import BENCH_SLOTS, SLOT_ELIGIBILITY
+
+log = logging.getLogger(__name__)
 
 
 def next_reconciliation(eligible_at: int, now: int) -> int:
@@ -127,6 +130,9 @@ def build_participants(rosters: list, scores: dict, bracket: dict, period: dict)
         if (not isinstance(positions, list) or not positions
                 or any(not isinstance(p, str) or p not in SLOT_ELIGIBILITY and p not in BENCH_SLOTS for p in positions)
                 or not any(p in SLOT_ELIGIBILITY for p in positions)):
+            # The slot names are the only way to learn which league shape is missing.
+            log.warning("Recap roster slots unsupported: %s", sorted({str(p) for p in positions or []}
+                - set(SLOT_ELIGIBILITY) - BENCH_SLOTS))
             raise ValueError("roster_positions_unsupported")
         starter_count = sum(p not in BENCH_SLOTS for p in positions)
         phase = period["phase"]
