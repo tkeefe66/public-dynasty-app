@@ -199,7 +199,37 @@ class ChainSummary:
     capabilities: dict
 
 
+def _usable(raw: dict) -> bool | None:
+    """None when a saved entry must be treated as a miss; else whether the
+    league pays threshold bonuses. One rule for `read` and for the summary."""
+    # Stale schema (e.g. pre-bracket grades) -> re-grade.
+    if raw.get("schema_version") != SCHEMA_VERSION:
+        return None
+    # Pre-migration entries lack `owners`; treat as a miss so the
+    # cold-start flow re-pulls and re-grades them.
+    if "owners" not in raw:
+        return None
+    if not raw.get("chain"):
+        return False
+    try:
+        latest = max(raw["chain"], key=lambda league: int(league.get("season", 0)))
+        scoring = latest.get("scoring_settings") or {}
+        if not isinstance(scoring, dict):
+            return None
+        bonuses = [ThresholdBonus(**rule) for rule in (latest.get("scoring_bonuses") or ())]
+        return bool(has_threshold_bonuses(scoring, bonuses=bonuses))
+    except (TypeError, ValueError, OverflowError):
+        # Corrupt rules cannot justify either scores or comparisons.
+        return None
+
+
 _SUMMARIES: dict = {}
+
+
+def _summarize(raw: dict) -> "ChainSummary":
+    return ChainSummary(league_name_by_id=dict(raw.get("league_name_by_id") or {}),
+                        league_season_by_id=dict(raw.get("league_season_by_id") or {}),
+                        capabilities=dict(raw.get("capabilities") or {}))
 
 
 class ChainCache:
@@ -224,37 +254,22 @@ class ChainCache:
             return None
         with open(path) as f:
             raw = json.load(f)
-        # Stale schema (e.g. pre-bracket grades) -> re-grade.
-        if raw.get("schema_version") != SCHEMA_VERSION:
-            return None
         if (owner_identity_version is not None
                 and raw.get("owner_identity_version", "") != owner_identity_version):
             return None
-        # Pre-migration entries lack `owners`; treat as a miss so the
-        # cold-start flow re-pulls and re-grades them.
-        if "owners" not in raw:
+        bonus = _usable(raw)
+        if bonus is None:
             return None
         # The initial Yahoo bonus release saved standard/PPR projections next
         # to bonus-inclusive actuals. Decoding its legacy rules fixes future
         # scoring, but does not repair those already-materialized comparisons.
         # Omit only that unsupported baseline on read; keep actual results and
         # saved prose, and never rewrite the stored blob just to serve a page.
-        if raw.get("chain"):
-            try:
-                latest = max(raw["chain"], key=lambda league: int(league.get("season", 0)))
-                scoring = latest.get("scoring_settings") or {}
-                if not isinstance(scoring, dict):
-                    return None
-                bonuses = [ThresholdBonus(**rule)
-                           for rule in (latest.get("scoring_bonuses") or ())]
-                if has_threshold_bonuses(scoring, bonuses=bonuses):
-                    raw["drafted_picks"] = [
-                        {**pick, "projected_points": None}
-                        for pick in (raw.get("drafted_picks") or ())
-                    ]
-            except (TypeError, ValueError, OverflowError):
-                # Corrupt rules cannot justify either scores or comparisons.
-                return None
+        if bonus:
+            raw["drafted_picks"] = [
+                {**pick, "projected_points": None}
+                for pick in (raw.get("drafted_picks") or ())
+            ]
         # roster_to_user_by_league keys come back as strings from JSON; coerce.
         rmap = raw.get("roster_to_user_by_league") or {}
         coerced = {
@@ -289,19 +304,54 @@ class ChainCache:
             return None
         key = (str(path), stat.st_mtime_ns, stat.st_size)
         if key not in _SUMMARIES:
-            entry = self.read(league_id, max_age_seconds)
+            found = self._saved_summary(league_id, key)
+            if found is None:
+                entry = self.read(league_id, max_age_seconds)
+                found = None if entry is None else _summarize(asdict(entry))
+                if found is not None:
+                    self._save_summary(league_id, key, found)
             for stale in [k for k in _SUMMARIES if k[0] == key[0]]:
                 del _SUMMARIES[stale]
-            _SUMMARIES[key] = None if entry is None else ChainSummary(
-                league_name_by_id=dict(entry.league_name_by_id or {}),
-                league_season_by_id=dict(entry.league_season_by_id or {}),
-                capabilities=dict(entry.capabilities or {}))
+            _SUMMARIES[key] = found
         return _SUMMARIES[key]
 
+    def _summary_path(self, league_id: str) -> Path:
+        # Must not match `chain_*.json`: several callers list leagues by that pattern.
+        return self.cache_dir / f"summary_{league_id}.json"
+
+    def _saved_summary(self, league_id: str, key: tuple) -> "ChainSummary | None":
+        """The small file beside a league's saved data. Without it the first
+        list page after every deploy, and after every refresh, parsed every
+        league's whole file again."""
+        try:
+            saved = json.loads(self._summary_path(league_id).read_text())
+            if saved["schema_version"] != SCHEMA_VERSION or saved["file"] != list(key[1:]):
+                return None
+            return ChainSummary(**saved["summary"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def _save_summary(self, league_id: str, key: tuple, found: "ChainSummary") -> None:
+        try:
+            write_json_atomic(self._summary_path(league_id), {
+                "schema_version": SCHEMA_VERSION, "file": list(key[1:]), "summary": asdict(found)})
+        except OSError:
+            pass  # the summary is a shortcut; the league's own file is the record
+
     def write(self, league_id: str, entry: ChainCacheEntry) -> None:
-        write_json_atomic(self._path(league_id), asdict(entry))
+        raw = asdict(entry)
+        path = self._path(league_id)
+        write_json_atomic(path, raw)
+        if _usable(raw) is None:
+            return
+        try:
+            stat = path.stat()
+        except OSError:
+            return
+        self._save_summary(league_id, (str(path), stat.st_mtime_ns, stat.st_size), _summarize(raw))
 
     def invalidate(self, league_id: str) -> None:
+        self._summary_path(league_id).unlink(missing_ok=True)
         path = self._path(league_id)
         if path.exists():
             path.unlink()
