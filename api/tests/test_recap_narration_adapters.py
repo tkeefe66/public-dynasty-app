@@ -164,3 +164,25 @@ async def test_canonical_artifact_review_reaches_speech_verifier(maker, tmp_path
         else:
             with pytest.raises(Held, match="speech_verification_failed"):
                 await el.validate_speech(db, stage, result)
+
+
+@pytest.mark.asyncio
+async def test_descriptive_provider_drift_passes_and_identity_or_price_drift_stops(monkeypatch, caplog):
+    import copy
+    approval = qualified(monkeypatch)
+    stage = SimpleNamespace(episode_id="episode", evidence_json="")
+    same = await el.validate_preflight(None, stage, {"report": approval["metadata"]})
+    drifted = copy.deepcopy(approval["metadata"])
+    drifted.setdefault("model", {})["maximum_text_length_per_request"] = 123456
+    drifted.setdefault("voice", {})["available_for_tiers"] = ["changed"]
+    with caplog.at_level("WARNING"):
+        evidence = await el.validate_preflight(None, stage, {"report": drifted})
+    # Later steps compare against the calibration, so the binding must not move.
+    assert evidence == same
+    assert "model.maximum_text_length_per_request" in caplog.text
+    for section, key, value in (("model", "model_rates", {"changed": 1}), ("model", "token_cost_factor", 99),
+                                ("subscription", "tier", "another"), ("sharing", "rate", 9), ("voice", "brand_new", 1)):
+        report = copy.deepcopy(approval["metadata"])
+        report.setdefault(section, {})[key] = value
+        with pytest.raises(Held, match="media_preflight_metadata_changed"):
+            await el.validate_preflight(None, stage, {"report": report})

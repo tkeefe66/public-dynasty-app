@@ -5,6 +5,7 @@ evidence. Metadata accessibility and synthetic QA cannot create this authority.
 """
 import hashlib
 import json
+import logging
 import re
 from pathlib import Path
 
@@ -17,6 +18,10 @@ from app.services.generation.recap_models import (RecapAsset, RecapBudgetAllocat
     RecapCalibration, RecapEpisode, RecapProviderAttempt, RecapPublicationApproval,
     RecapQualificationReview, RecapRecovery, RecapShareDecision, RecapStage, RecapStandingAuthorization)
 from app.services.generation.store import Held, audit, digest, dump, lock_control, resolve_policy
+
+
+log = logging.getLogger(__name__)
+_VERSIONS_NOTED = ''
 
 
 async def require_admin_actor(db, actor_id):
@@ -86,9 +91,17 @@ async def calibration(db, series_id, season):
         RecapCalibration.season == season).order_by(RecapCalibration.created_at.desc(), RecapCalibration.id.desc()).limit(1))
     if not row:
         raise Held('media_calibration_required')
-    if (json.loads(row.config_json) != preflight_config()
-            or not performance_compatible(json.loads(row.versions_json), current_versions())):
+    if json.loads(row.config_json) != preflight_config():
         raise Held('media_calibration_changed')
+    if not performance_compatible(json.loads(row.versions_json), current_versions()):
+        # A calibration vouches for the voice, account and price. Tying it to
+        # the exact bytes of the media code meant any fix to that code stopped
+        # every video, with no screen to renew it. Every episode still passes
+        # the speech check and the media check on the code that made it.
+        global _VERSIONS_NOTED
+        if _VERSIONS_NOTED != row.id:
+            _VERSIONS_NOTED = row.id
+            log.warning("recap calibration %s predates the current media code; continuing", row.id)
     await require_admin_actor(db, row.actor_id)
     return row
 

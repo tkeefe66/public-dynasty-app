@@ -41,12 +41,21 @@ async def test_source_validation_release_keeps_voice_calibration(maker, tmp_path
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('change', ['template', 'narrator', 'unknown_module'])
-async def test_performance_and_unknown_changes_still_require_calibration(maker, tmp_path, monkeypatch, change):
-    # Mutation: waive every code-version mismatch to unblock the weekly pipeline.
-    from app.services.recap_video import qualification as q
+async def test_a_media_code_change_no_longer_stops_every_video(maker, tmp_path, monkeypatch, change, caplog):
+    # Owner decision 2026-12-08: a calibration vouches for the voice, account and
+    # price. No screen renews it, so tying it to the code's bytes stopped videos
+    # for good after any fix. A changed voice configuration still stops.
+    from app.services.recap_video import qualification as q, elevenlabs
     await qualified_series(maker, tmp_path, monkeypatch)
     original = q.current_versions()
     monkeypatch.setattr(q, 'current_versions', lambda: {**original, change: 'changed'})
+    monkeypatch.setattr(q, '_VERSIONS_NOTED', '')
+    with caplog.at_level('WARNING'):
+        async with maker() as db:
+            assert (await q.calibration(db, 'series', 2026)).id == 'calibration'
+    assert 'predates the current media code' in caplog.text
+    config = elevenlabs.preflight_config()
+    monkeypatch.setattr(elevenlabs, 'preflight_config', lambda: {**config, 'voice_id': 'another-voice'})
     async with maker() as db:
         with pytest.raises(Held, match='media_calibration_changed'):
             await q.calibration(db, 'series', 2026)

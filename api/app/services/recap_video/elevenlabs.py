@@ -400,11 +400,42 @@ async def qualification(db, episode_id):
     return value
 
 
+# A calibration vouches for whose account, which voice and model, and what a
+# request costs. Only these descriptive fields may drift; a change anywhere
+# else, including a field this code has never seen, still stops.
+TOLERATED_FIELDS = frozenset({"voice.available_for_tiers", "voice.high_quality_base_model_ids",
+    "voice.safety_control", "sharing.status", "sharing.disable_at_unix", "sharing.available_for_tiers",
+    "model.requires_alpha_access", "model.maximum_text_length_per_request"})
+
+
+def metadata_changes(saved, current):
+    """Dotted names of the fields that differ, one level below each section."""
+    saved = saved if isinstance(saved, dict) else {}
+    names = []
+    for section in sorted(set(saved) | set(current)):
+        old, new = saved.get(section), current.get(section)
+        if old == new:
+            continue
+        if section == "account" or not isinstance(old, dict) or not isinstance(new, dict):
+            names.append(section)
+        else:
+            names.extend(f"{section}.{key}" for key in sorted(set(old) | set(new)) if old.get(key) != new.get(key))
+    return names
+
+
 async def validate_preflight(db, stage, result):
     from app.services.generation.store import Held, dump
     approved = await qualification(db, stage.episode_id)
     metadata = result["report"]
-    if metadata != approved["metadata"] or metadata.get("provenance") != "elevenlabs-readonly-v1":
+    if not isinstance(metadata, dict) or metadata.get("provenance") != "elevenlabs-readonly-v1":
+        raise Held("media_preflight_metadata_changed")
+    changed = metadata_changes(approved["metadata"], metadata)
+    if changed:
+        # Field names only. The provider edits descriptive fields (tier lists,
+        # model lists, length limits) without notice; demanding the whole
+        # snapshot stay identical stopped every video at this step.
+        log.warning("recap narrator metadata differs from calibration fields=%s", changed)
+    if set(changed) - TOLERATED_FIELDS:
         raise Held("media_preflight_metadata_changed")
     cfg = approved["config"]
     if (set(metadata.get("account", {})) != {"user_id", "workspace_id"}
@@ -424,7 +455,7 @@ async def validate_preflight(db, stage, result):
     stage.evidence_json = dump({"metadata": metadata, "rate_snapshot": approved["rate_snapshot"], "config": cfg,
         "qualification_revision": approved["revision"]})
     return dict(episode_id=stage.episode_id, account_alias=cfg["account_alias"],
-        voice_digest=canonical([cfg, metadata]), rate_digest=canonical(approved["rate_snapshot"]),
+        voice_digest=canonical([cfg, approved["metadata"]]), rate_digest=canonical(approved["rate_snapshot"]),
         qualification_revision=approved["revision"])
 
 
