@@ -327,8 +327,9 @@ def test_malformed_saved_threshold_rules_require_rebuild(cache, league):
     assert cache.read("L1") is None
 
 
-def test_summary_reads_the_file_once_until_it_changes(cache, monkeypatch):
-    # Mutation: call read() every time and each list page parses every league's whole file.
+def test_summary_never_parses_a_league_file_the_app_wrote(cache, monkeypatch):
+    # Mutation: call read() and each list page parses every league's whole file,
+    # again after every deploy and every refresh.
     from app.services import chain_cache
     cache.write("L1", _make_entry())
     calls = []
@@ -336,10 +337,47 @@ def test_summary_reads_the_file_once_until_it_changes(cache, monkeypatch):
     monkeypatch.setattr(chain_cache.ChainCache, "read",
                         lambda self, *a, **k: calls.append(1) or real(self, *a, **k))
     first = cache.summary("L1")
-    assert cache.summary("L1") is first and len(calls) == 1
+    assert cache.summary("L1") is first
     assert (first.league_name_by_id, first.league_season_by_id) == ({"L1": "Test League"}, {"L1": 2025})
     renamed = _make_entry()
     renamed.league_name_by_id = {"L1": "Renamed League"}
     cache.write("L1", renamed)
     assert cache.summary("L1").league_name_by_id == {"L1": "Renamed League"}
+    chain_cache._SUMMARIES.clear()  # a new server process
+    assert cache.summary("L1").league_name_by_id == {"L1": "Renamed League"}
+    assert calls == []
     assert cache.summary("missing") is None
+
+
+def test_summary_falls_back_to_the_league_file_and_then_remembers(cache, monkeypatch):
+    from app.services import chain_cache
+    cache.write("L1", _make_entry())
+    cache._summary_path("L1").unlink()  # saved before summaries existed
+    calls = []
+    real = chain_cache.ChainCache.read
+    monkeypatch.setattr(chain_cache.ChainCache, "read",
+                        lambda self, *a, **k: calls.append(1) or real(self, *a, **k))
+    chain_cache._SUMMARIES.clear()
+    assert cache.summary("L1").league_name_by_id == {"L1": "Test League"}
+    chain_cache._SUMMARIES.clear()
+    assert cache.summary("L1").league_name_by_id == {"L1": "Test League"} and len(calls) == 1
+
+
+def test_a_summary_for_a_different_file_or_an_unusable_entry_is_ignored(cache):
+    import json as _json
+    import os
+    from app.services import chain_cache
+    cache.write("L1", _make_entry())
+    stale = _make_entry()
+    stale.league_name_by_id = {"L1": "Edited Outside The App"}
+    path = cache._path("L1")
+    path.write_text(_json.dumps(chain_cache.asdict(stale)))
+    os.utime(path, ns=(path.stat().st_atime_ns, path.stat().st_mtime_ns + 10 ** 9))
+    chain_cache._SUMMARIES.clear()
+    assert cache.summary("L1").league_name_by_id == {"L1": "Edited Outside The App"}
+    old = _make_entry()
+    old.schema_version = chain_cache.SCHEMA_VERSION - 1
+    cache.write("L2", old)
+    assert cache.summary("L2") is None and not cache._summary_path("L2").exists()
+    cache.invalidate("L1")
+    assert not cache._summary_path("L1").exists()

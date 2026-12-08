@@ -102,6 +102,8 @@ def create_app() -> FastAPI:
     # user (see app/ratelimit.py). The handler turns over-limit into HTTP 429.
     app.state.limiter = limiter
     app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+    from app.slow_requests import SlowRequests
+    app.add_middleware(SlowRequests)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,
