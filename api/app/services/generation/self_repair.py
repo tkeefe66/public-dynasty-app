@@ -214,7 +214,12 @@ async def repair_job(db, job, control, now: int, budget: dict) -> str:
     if block or (exhausted and not forgiven):
         return "owner"
     known = await failure_ledger.for_job(db, job)
-    if failure_ledger.hopeless(known, job) and not forgiven:
+    # A job that stopped at a gate (a closed safety stop, a pause) did not fail:
+    # every resume while the gate was shut counted as a repair that never
+    # worked, so thirteen stories were judged a bug and left for the owner
+    # after their stop had reopened, with no button anywhere to free them.
+    gated = job.reason in GATES
+    if failure_ledger.hopeless(known, job) and not forgiven and not gated:
         # Repairs have never fixed this failure: it is a bug, not bad luck.
         return "owner"
     if not _due(job, now, None if forgiven else known):

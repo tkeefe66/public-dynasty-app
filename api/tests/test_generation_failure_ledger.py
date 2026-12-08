@@ -138,3 +138,17 @@ async def test_the_worker_records_a_real_failure_with_its_cause(maker, tmp_path)
         assert (row.feature, row.code, row.error_class, row.count) == ("gm_rating_blurb", "execution_failed", "ValueError", 1)
         assert row.sample.startswith("Content validation failed")
         assert saved.failure_fingerprint == row.fingerprint and saved.state == "needs_attention"
+
+
+def test_a_job_that_only_stopped_at_a_safety_stop_is_never_judged_hopeless(ledger_db):  # noqa: F811
+    # Production 2026-12-08: thirteen stories were resumed while their stop was
+    # shut, each resume counted as a failed repair, and once the stop reopened
+    # they were left for the owner as a bug with no button to free them.
+    add(ledger_db, "gated", "held", "feature_breaker_open")
+    async def teach():
+        async with ledger_db.begin() as db:
+            row = await failure_ledger.for_job(db, await db.get(GenerationOperation, "gated"))
+            row.repairs_tried, row.repairs_worked = HOPELESS_AFTER + 3, 0
+    asyncio.run(teach())
+    assert run_sweep(ledger_db)["repaired"] == 1
+    assert job(ledger_db, "gated").state == "queued"
