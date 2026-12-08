@@ -151,3 +151,12 @@ def test_a_reversal_is_still_caught_with_another_player_in_the_sentence():
         "Avery sold Chris Olave for Mike Evans.",
     ):
         assert any("reversed direction" in s for s in find_violations("Taylor wins", body, facts)), body
+
+
+def test_only_style_separates_house_style_from_a_wrong_fact():
+    from sleeper_dynasty.llm.story_validation import only_style
+    facts = _facts()
+    style = find_violations("Taylor wins", "Taylor is betting on the aging slot receiver.", facts)
+    wrong = find_violations("Taylor wins", "Taylor sold Mike Evans. Bet on the aging receiver.", facts)
+    assert style and only_style(style)
+    assert not only_style(wrong) and not only_style([])

@@ -136,6 +136,19 @@ def _subject_did(text: str, owner: str, verbs: str, name: str) -> bool:
     return False
 
 
+_STYLE = ("bare positional epithet", "headline too long")
+
+
+def only_style(violations: list[str]) -> bool:
+    """True when every violation is house style, not a wrong fact.
+
+    A reversed direction is a false statement and must never be published. An
+    epithet or a nine-word headline is a persona lapse: worth one correction,
+    not worth discarding a paid, factually sound story and closing the feature.
+    """
+    return bool(violations) and all(v.startswith(_STYLE) for v in violations)
+
+
 def find_violations(verdict: str, body: str, facts: TradeStoryFacts) -> list[str]:
     """Return human-readable semantic violations (empty list = clean)."""
     violations: list[str] = []

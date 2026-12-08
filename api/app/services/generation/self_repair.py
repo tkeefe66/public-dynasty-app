@@ -22,7 +22,7 @@ import json
 import logging
 from types import SimpleNamespace
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.services.generation import failure_ledger, owner_alert
 from app.services.generation.commands import FREE_REFRESH_KINDS, cancel, require_actor
@@ -96,6 +96,49 @@ def _due(job, now: int, known=None) -> bool:
     return now >= job.updated_at + PAID_DELAYS[min(job.retry_count, len(PAID_DELAYS) - 1)]
 
 
+MAX_WRITES = 3
+
+
+async def fresh_attempt(db, job, control, now: int) -> str:
+    """Close a failed story or blurb so the normal automatic rules write it again.
+
+    A story or blurb that failed its content check had no way forward at all:
+    no retry, no replacement, only the owner cancelling it by hand. Cancelling
+    is the whole repair. The next league refresh sees the content is missing
+    and the scheduler admits it under the same rules as any other automatic
+    writing: the monthly limit, the safety stop, the league's settings. Nothing
+    here starts a request or sets an allowance.
+
+    Bounded three ways: at most MAX_WRITES attempts ever exist for one piece of
+    content, less than half the monthly limit may be committed, and it never
+    runs while the feature's safety stop is closed.
+    """
+    from app.repositories.app_settings import get_monthly_budget
+    from app.services.generation.commands import UNRESOLVED
+    from app.services.generation.models import ProviderAttempt
+    from app.services.generation.planner import HISTORY_AUTO, history_auto
+
+    if (job.kind != "generation" or job.feature not in HISTORY_AUTO or not job.subject
+            or (job.state, job.reason) != ("needs_attention", "execution_failed")):
+        return ""
+    if json.loads(control.breakers_json).get(job.feature, {}).get("open"):
+        return ""
+    attempts = (await db.scalars(select(ProviderAttempt).where(
+        ProviderAttempt.operation_id == job.id))).all()
+    if len(attempts) != job.calls or any(
+            row.state in UNRESOLVED or row.cost_microusd is None for row in attempts):
+        return ""  # an unsettled charge: writing again could pay twice
+    written = await db.scalar(select(func.count()).select_from(GenerationOperation).where(
+        GenerationOperation.subject == job.subject, GenerationOperation.kind == "generation"))
+    if written >= MAX_WRITES:
+        return ""
+    if not await history_auto(db, job.feature, now):
+        return "waiting" if await get_monthly_budget(db) > 0 else ""
+    await cancel(db, job.id, ACTOR, f"Self-repair: attempt {written} of {MAX_WRITES} failed its content "
+                 "check; closing it so the automatic rules can write this again")
+    return "cleared"
+
+
 async def repair_job(db, job, control, now: int, budget: dict) -> str:
     """Return repaired, cleared, waiting, owner or reconnect for one stopped job."""
     from app.services.generation import administration
@@ -131,6 +174,10 @@ async def repair_job(db, job, control, now: int, budget: dict) -> str:
     action = guidance["action"]
     if action in OWNER_ACTIONS:
         return "owner"
+    if guidance.get("dead_end"):
+        fresh = await fresh_attempt(db, job, control, now)
+        if fresh:
+            return fresh
     if action in ("wait", "related", "none", "settings"):
         return "waiting"
     if action == "saved":

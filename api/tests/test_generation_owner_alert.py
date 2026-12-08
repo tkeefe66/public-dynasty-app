@@ -109,3 +109,65 @@ def test_old_content_that_used_up_its_attempts_on_the_dropped_approval_runs_agai
     assert result["repaired"] == 1 and result["needs_owner"] == {}
     assert job(alert_db, "old").state == "queued"
     planner._history_memo.clear()
+
+
+def failed_write(maker, ident, subject="trade", settled=True, feature="trade_story"):
+    from app.services.generation.models import ProviderAttempt
+    add(maker, ident, "needs_attention", "execution_failed", calls=2, subject=subject, feature=feature)
+    async def attempts():
+        async with maker.begin() as db:
+            for stage in (1, 2):
+                db.add(ProviderAttempt(operation_id=ident, stage=stage, generation=1, request_digest="d",
+                    request_json="{}", model="m", state="succeeded" if settled or stage == 1 else "unknown",
+                    cost_microusd=1000 if settled or stage == 1 else None))
+    asyncio.run(attempts())
+
+
+def limit(maker, value):
+    async def run():
+        planner._history_memo.clear()
+        async with maker.begin() as db:
+            await set_monthly_budget(db, value)
+    asyncio.run(run())
+
+
+def test_a_story_that_failed_its_content_check_is_closed_so_it_can_be_written_again(alert_db):  # noqa: F811
+    # Mutation: leave it, and the story has no way forward but the owner's Cancel.
+    failed_write(alert_db, "bad")
+    limit(alert_db, 0.0)
+    assert run_sweep(alert_db)["owner"] == 1 and job(alert_db, "bad").state == "needs_attention"
+    limit(alert_db, 50.0)
+    result = run_sweep(alert_db)
+    row = job(alert_db, "bad")
+    # Closed only: no request, no allowance. The scheduler admits the rewrite.
+    assert result["cleared"] == 1 and result["needs_owner"] == {}
+    assert (row.state, row.calls, row.max_calls) == ("cancelled", 2, 2)
+    planner._history_memo.clear()
+
+
+def test_a_third_failed_write_of_the_same_content_goes_to_the_owner(alert_db):  # noqa: F811
+    # Mutation: no bound, and one unwritable story is bought again on every refresh.
+    limit(alert_db, 50.0)
+    add(alert_db, "first", "cancelled", "owner_cancelled", calls=2, subject="trade", feature="trade_story")
+    add(alert_db, "second", "cancelled", "owner_cancelled", calls=2, subject="trade", feature="trade_story")
+    failed_write(alert_db, "third")
+    result = run_sweep(alert_db)
+    assert result["owner"] == 1 and job(alert_db, "third").state == "needs_attention"
+    planner._history_memo.clear()
+
+
+def test_a_failed_write_is_left_alone_when_rewriting_is_unsafe(alert_db):  # noqa: F811
+    from app.services.generation.models import GenerationControl
+    limit(alert_db, 50.0)
+    failed_write(alert_db, "unpaid", subject="a", settled=False)   # an unsettled charge
+    failed_write(alert_db, "recap", subject="b", feature="analyst")  # recaps stay on approval
+    assert run_sweep(alert_db)["cleared"] == 0
+    assert {job(alert_db, i).state for i in ("unpaid", "recap")} == {"needs_attention"}
+    failed_write(alert_db, "stopped", subject="c")
+    async def close():
+        async with alert_db.begin() as db:
+            (await db.get(GenerationControl, "global")).breakers_json = json.dumps(
+                {"trade_story": {"open": True, "probes": 9, "opened_at": stamp()}})
+    asyncio.run(close())
+    assert run_sweep(alert_db)["cleared"] == 0 and job(alert_db, "stopped").state == "needs_attention"
+    planner._history_memo.clear()
