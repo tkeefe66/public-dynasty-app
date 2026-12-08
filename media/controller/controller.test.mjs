@@ -134,3 +134,10 @@ test('creation capacity resumes exactly 24 hours after the oldest reserved attem
   assert.equal(f.events.filter(e => e === 'create').length, 1);
   assert.deepEqual(f.state().launches, [2000, 87400]);
 });
+
+test('the daily launch limit is 2 unless a whole number from 1 to 12 is configured', async () => {
+  const { dailyLaunchLimit } = await import('./controller.mjs');
+  assert.equal(dailyLaunchLimit(undefined), 2);
+  assert.equal(dailyLaunchLimit('6'), 6);
+  for (const bad of ['0', '13', '2.5', 'many', '']) assert.equal(dailyLaunchLimit(bad), 2);
+});

@@ -36,7 +36,8 @@ again afterward. Only that acknowledgement permits idle destruction. A controlle
 restart resumes the same draining or destroying identity. Ambiguous VM creation
 is recovered using its unique nonce; it is never blindly repeated.
 
-The controller permits at most two launches in a rolling day and a one-hour VM
+The controller permits at most two launches in a rolling day (a whole number
+from 1 to 12 in `RECAP_MAX_DAILY_LAUNCHES` replaces the two) and a one-hour VM
 lifetime. These are infrastructure bounds, separate from generation spending
 caps. Creation attempts reserve a launch before the cloud request; failed or
 unconfirmed attempts still count, even if no running VM is found. When demand

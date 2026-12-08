@@ -5,6 +5,7 @@ Absent adapters fail closed. Hooks execute only inside API, never from payloads.
 """
 import hashlib
 import json
+import logging
 import secrets
 
 from sqlalchemy import or_, select
@@ -15,6 +16,8 @@ from app.services.generation.commands import LEASE_SECONDS, require_actor
 from app.services.generation.models import ArtifactHead, ContentArtifact, GenerationOperation, stamp
 from app.services.generation.recap_models import RecapAsset, RecapBudgetAllocation, RecapEpisode, RecapProviderAttempt, RecapStage
 from app.services.generation.store import Conflict, Held, OwnershipLost, audit, digest, dump, lock_control, resolve_policy
+
+log = logging.getLogger(__name__)
 
 MEDIA_KINDS = frozenset({"preflight", "narrate", "speech_check", "render", "media_check"})
 LIFECYCLE = {"narrate": "narration", "speech_check": "speech_check", "render": "rendering", "media_check": "media_check"}
@@ -699,6 +702,8 @@ async def preparation_attention(db, episode_id, reason=''):
         return
     else:
         row.state, row.reason = state, reason
+    # Logged on change only: the reason an episode has no video step queued.
+    log.info("recap media preparation episode=%s state=%s reason=%s", episode_id[:12], state, reason)
     audit(db, 'api-projector', 'recap_media_preparation', episode_id,
         reason or 'Media preparation resumed', after={'state': state, 'reason': reason})
 

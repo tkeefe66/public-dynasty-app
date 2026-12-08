@@ -2,7 +2,13 @@ import { randomUUID } from 'node:crypto';
 
 export const IDLE_SECONDS = 300;
 export const MAX_SECONDS = 3600;
-export const MAX_DAILY_LAUNCHES = 2;
+/** Launches allowed in a rolling day: 2 unless RECAP_MAX_DAILY_LAUNCHES names
+ * a whole number from 1 to 12. Anything else keeps the default. */
+export function dailyLaunchLimit(raw) {
+  const value = Number(raw);
+  return Number.isInteger(value) && value >= 1 && value <= 12 ? value : 2;
+}
+export const MAX_DAILY_LAUNCHES = dailyLaunchLimit(process.env.RECAP_MAX_DAILY_LAUNCHES);
 
 /**
  * One caller under the persistent-volume flock. No provider calls here.
