@@ -193,6 +193,9 @@ async def repair_job(db, job, control, now: int, budget: dict) -> str:
     return "repaired"
 
 
+_reported: set = set()
+
+
 async def sweep(db, now: int | None = None) -> dict:
     now = stamp() if now is None else now
     control = await lock_control(db)
@@ -217,6 +220,12 @@ async def sweep(db, now: int | None = None) -> dict:
         counts[outcome] += 1
         if outcome == "owner":
             needs["job:" + ident] = owner_alert.describe(job.feature or "", before[1])
+            if ident not in _reported:
+                # Once per job per process: the reason a review session reads.
+                _reported.add(ident)
+                log.info("self-repair owner operation=%s kind=%s feature=%s league=%s was=%s/%s "
+                         "retries=%s fingerprint=%s", ident, job.kind, job.feature, job.league_id,
+                         *before, job.retry_count, job.failure_fingerprint)
         if outcome in ("repaired", "cleared"):
             log.info("self-repair %s operation=%s kind=%s feature=%s was=%s/%s",
                      outcome, ident, job.kind, job.feature, *before)
