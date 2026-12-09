@@ -42,6 +42,8 @@ class Settings(BaseSettings):
     recap_restore_epoch: str = ""
     recap_restore_evidence_digest: str = ""
     # Exact approved voice stays in protected configuration, never a fixture ID.
+    # League names (comma separated) that get a weekly video; every other league gets none.
+    video_leagues: str = "Rico's Roughnecks"
     elevenlabs_voice_id: str = ""
     elevenlabs_account_identity_digest: str = ""
     elevenlabs_dialogue_settings: dict = {}

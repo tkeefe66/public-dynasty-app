@@ -260,7 +260,8 @@ async def observe_period(db, key: EpisodeKey, snapshot: dict, now: int) -> str:
             RecapEpisode.season == row.season, RecapEpisode.week > row.week))).all()
         for later in later_rows:
             await bind_dependencies(db, later)
-    log.info("Recap readiness episode=%s state=%s reason=%s due=%s", ident, row.lifecycle, row.hold, row.next_observation_at)
+    log.info("Recap readiness league=%s week=%s episode=%s state=%s reason=%s due=%s", row.league_id, row.week,
+        ident, row.lifecycle, row.hold, row.next_observation_at)
     return ident
 
 

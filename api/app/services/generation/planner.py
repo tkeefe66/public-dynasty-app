@@ -82,15 +82,21 @@ async def observe(db, *, series_id, league_id, feature, subject, event, payload)
     row.hold = ""
     event_at = int(payload.get("event_at") or 0)
     week = int(payload.get("week") or 0)
+    video_season = False
+    if feature == "recap_video":
+        # A league the owner named for videos gets one for every week of the
+        # season being played; the video spending limits are what bound it.
+        from app.services.recap_video.video_scope import whole_season
+        video_season = await whole_season(db, series_id, payload)
     if not series.activated_at:
         row.hold = "historical_approval_required"
     elif ((event_at <= series.activated_at
             or (feature != "trade_story" and week <= series.activation_week))
+            and not video_season
             and not await history_allowed(db, series_id, feature, payload)):
         row.hold = "historical_approval_required"
-    if feature == "recap_video" and not row.hold:
-        # Earlier weeks get their written recap without asking; a video for one
-        # is a separate, costlier decision and still waits for the owner.
+    if feature == "recap_video" and not row.hold and not video_season:
+        # Anywhere else a video for an earlier week still waits for the owner.
         current = await db.get(LeagueSeason, league_id)
         if current and week < current.latest_week:
             row.hold = "historical_approval_required"
@@ -109,6 +115,7 @@ async def observe(db, *, series_id, league_id, feature, subject, event, payload)
         # A replacement once sent for review stays manual, except where the
         # owner has dropped approvals for this kind of content altogether.
         if (await replacement_requires_approval(db, subject, event)
+                and not video_season
                 and not await history_allowed(db, series_id, feature, payload)):
             row.hold = "manual_approval_required"
     if not row.hold:

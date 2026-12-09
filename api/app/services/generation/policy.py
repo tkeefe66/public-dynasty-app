@@ -75,8 +75,8 @@ def paid_capabilities(raw: dict | None) -> dict | None:
 def supports_feature(capabilities, provider, feature):
     if not capabilities or provider not in ("sleeper", "yahoo") or feature not in FEATURES:
         return False
-    if feature == "recap_video":
-        return provider == "sleeper"
+    # Which leagues get a video is the owner's choice of league (video_scope),
+    # not a property of where the league is hosted.
     if feature == "franchise_blurb":
         return capabilities["roster_continuity"]
     return True

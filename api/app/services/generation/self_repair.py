@@ -122,8 +122,11 @@ async def fresh_attempt(db, job, control, now: int) -> str:
     from app.services.generation.models import ProviderAttempt
     from app.services.generation.planner import HISTORY_AUTO, history_auto
 
-    reasons = REWRITE_REASONS if job.feature == "analyst" else ("execution_failed",)
-    if (job.kind != "generation" or job.feature not in HISTORY_AUTO or not job.subject
+    reasons = REWRITE_REASONS if job.feature in ("analyst", "recap_video") else ("execution_failed",)
+    from app.services.recap_video.video_scope import whole_season
+    payload = json.loads(job.payload_json or "{}")
+    video = job.feature == "recap_video" and await whole_season(db, job.series_id, payload)
+    if (job.kind != "generation" or not (job.feature in HISTORY_AUTO or video) or not job.subject
             or job.state != "needs_attention" or job.reason not in reasons):
         return ""
     if json.loads(control.breakers_json).get(job.feature, {}).get("open"):
@@ -138,7 +141,7 @@ async def fresh_attempt(db, job, control, now: int) -> str:
     if written >= MAX_WRITES:
         return ""
     from app.services.generation.planner import history_allowed
-    if not await history_allowed(db, job.series_id, job.feature, json.loads(job.payload_json or "{}"), now):
+    if not video and not await history_allowed(db, job.series_id, job.feature, payload, now):
         if await history_auto(db, job.feature, now):
             return ""  # the limit has room, so this is a season that ended: the owner's call
         return "waiting" if await get_monthly_budget(db) > 0 else ""
@@ -206,7 +209,7 @@ async def repair_job(db, job, control, now: int, budget: dict) -> str:
     action = guidance["action"]
     if action == "budget":
         return await after_limit(db, job, now)
-    if action == "replacement" and job.feature == "analyst":
+    if action == "replacement" and job.feature in ("analyst", "recap_video"):
         # The owner dropped approvals for the Weekly Analyst. A failed recap is
         # closed and written again under the automatic rules, three times at most.
         return await fresh_attempt(db, job, control, now) or "owner"
@@ -322,6 +325,13 @@ async def sweep(db, now: int | None = None) -> dict:
     restored = await restore_inventory_withdrawals(db)
     if restored:
         log.info("self-repair restored %s recap weeks withdrawn for late-collected earlier weeks", restored)
+    from app.services.recap_video import video_scope
+    try:
+        async with db.begin_nested():
+            videos = await video_scope.apply(db)
+    except (Held, Conflict, ValueError) as exc:
+        videos = {}
+        log.warning("self-repair could not set up the video leagues: %s", exc)
     jobs = (await db.scalars(select(GenerationOperation).where(
         GenerationOperation.state.in_(("held", "needs_attention")))
         .order_by(GenerationOperation.created_at).limit(200))).all()
@@ -359,7 +369,8 @@ async def sweep(db, now: int | None = None) -> dict:
             needs["stop:" + feature] = f"{label}: safety stop still closed after every self-test"
     for league in await leagues_needing_reconnect(db):
         needs["reconnect:" + league["league_id"]] = f"{league['name']}: a member needs to reconnect Yahoo"
-    result = {**counts, "probed": probed, "checked_at": now, "problems": await failure_ledger.top(db)}
+    result = {**counts, "probed": probed, "checked_at": now, "videos": videos,
+              "problems": await failure_ledger.top(db)}
     STATUS.clear()
     STATUS.update(result)
     if counts["repaired"] or counts["cleared"] or probed:

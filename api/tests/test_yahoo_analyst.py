@@ -162,8 +162,11 @@ async def test_scheduler_enqueues_yahoo_only_with_current_connected_grant(maker)
         assert await db.scalar(select(func.count()).select_from(ProviderAttempt)) == 0
 
 
-def test_yahoo_supports_text_recap_but_not_sleeper_video_workflow():
-    # Mutation: retain the blanket Analyst exclusion or enable unsupported Yahoo video.
-    from app.services.generation.policy import supports_feature
+def test_yahoo_supports_text_recap_and_video_is_the_owners_choice_of_league():
+    # Owner decision 2026-12-08: the one league named for videos is a Yahoo
+    # league. Which leagues get one is decided by video_scope and is off by
+    # default. Mutation: retain a blanket exclusion by host for either feature.
+    from app.services.generation.policy import Policy, supports_feature
     assert supports_feature(CAPABILITIES, "yahoo", "analyst")
-    assert not supports_feature(CAPABILITIES, "yahoo", "recap_video")
+    assert supports_feature(CAPABILITIES, "yahoo", "recap_video")
+    assert Policy().features["recap_video"].mode == "disabled"

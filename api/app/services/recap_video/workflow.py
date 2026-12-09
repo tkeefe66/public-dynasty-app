@@ -37,6 +37,29 @@ def worker_can_claim(capabilities: set[str], kind: str) -> bool:
     return kind in capabilities and kind in MEDIA_KINDS
 
 
+async def require_media_actor(db, job):
+    """The saved owner must still be allowed; a media step reads nothing from Yahoo.
+
+    The ordinary check also demands Yahoo's five-minute proof of access and the
+    exact sign-in the script was written under. A narration or a render takes
+    far longer than five minutes and touches only what the app already stored,
+    so on a Yahoo league every media step stopped with provider_grant_changed.
+    Here the member must still be signed in to Yahoo with this league listed.
+    """
+    try:
+        await require_actor(db, job)
+        return
+    except Held as exc:
+        if exc.code != "provider_grant_changed" or ".l." not in job.league_id:
+            raise
+    from app.db.models import YahooConnection, YahooLeagueGrant
+    connection = await db.get(YahooConnection, job.actor_id)
+    grant = await db.get(YahooLeagueGrant, (job.actor_id, job.league_id))
+    if (not connection or connection.status != "connected" or not grant
+            or grant.generation != connection.generation):
+        raise Held("provider_grant_changed")
+
+
 def _preflight_config():
     if PREFLIGHT_CONFIG is None:
         raise Held("media_qualification_required")
@@ -68,7 +91,7 @@ async def _preflight_current(db, stage):
     job = await db.get(GenerationOperation, stage.operation_id)
     if not episode or not job or job.kind != "media_preflight" or job.state != "succeeded":
         raise Held("media_preflight_invalid")
-    await require_actor(db, job)
+    await require_media_actor(db, job)
     actor = await db.get(User, job.actor_id)
     if not actor.is_admin or actor.email.lower() not in get_settings().admin_email_list:
         raise Held("admin_permission_removed")
@@ -192,7 +215,7 @@ async def _current(db, stage, *, now):
     head = await db.get(ArtifactHead, artifact.subject)
     if not head or head.artifact_id != artifact.id or head.hold:
         raise Held("media_script_changed")
-    await require_actor(db, job)
+    await require_media_actor(db, job)
     from app.services.recap_video.contracts import require_script_inputs
     episode = await require_script_inputs(db, job.series_id, job.league_id, json.loads(job.payload_json), media_checkpoint=True)
     from app.services.recap_video.pronunciation import require_pronunciation_stage
@@ -720,6 +743,11 @@ async def advance_media(maker):
             RecapEpisode.hold == "", RecapEpisode.admitted_at > 0).order_by(RecapEpisode.observed_at.desc()).limit(50))).all()
         for episode in episodes:
             episode_id = episode.episode_id
+            if (await resolve_policy(db, episode.series_id))['policy']['features']['recap_video']['mode'] == 'disabled':
+                # No video is wanted for this league: nothing to prepare and
+                # nothing for anyone to look at.
+                await preparation_attention(db, episode_id)
+                continue
             try:
                 async with db.begin_nested():
                     from app.services.recap_video.qualification import qualification_status
