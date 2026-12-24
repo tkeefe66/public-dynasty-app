@@ -502,8 +502,11 @@ function LedgerEntry({ href, isYou, children }: { href: string; isYou: boolean; 
    * draws the `--rule` hairline. The "you" marker moves to a border on the
    * entry — a drawn line, never an elevation. */
   return (
+    // Preparing an owner page reads the whole saved league, and every row in
+    // view would ask for it at once. Load it when it is opened.
     <Link
       href={href}
+      prefetch={false}
       className={`block border-t border-rule hover:bg-surface-sunk ${
         isYou ? "border-l-[3px] border-l-stamp bg-stamp-wash" : ""
       }`}

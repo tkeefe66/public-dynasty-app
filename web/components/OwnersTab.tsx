@@ -120,6 +120,7 @@ export function OwnersTab({ leagueId, owners, profiles, onProfilesChange, youUse
           return (
             <Link
               key={o.user_id}
+              prefetch={false}
               href={`/league/${leagueId}/owner/${o.user_id}`}
               aria-current={active ? "true" : undefined}
               onClick={(e) => {

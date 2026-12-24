@@ -44,6 +44,7 @@ export function TradeCard({ leagueId, trade }: Props) {
   return (
     <Link
       href={`/league/${leagueId}/trade/${trade.trade_id}`}
+      prefetch={false}
       className="block border-t border-rule hover:bg-surface-sunk"
     >
       <Row className="items-center grid-cols-[minmax(0,1fr)_auto] gap-3">

@@ -83,6 +83,8 @@ export interface AnalystEdition {
   edition_type?: "roast" | "results";
   season: number;
   week: number;
+  nfl_weeks?: number[];
+  playoff_round?: number | null;
   league_name: string;
   generated_at: string;
   model: string;
@@ -94,7 +96,17 @@ export interface AnalystEdition {
   context_note?: string | null;
 }
 
-export function analystArchive(leagueId: string): Promise<{ editions: AnalystEdition[] }> {
+/** A week the app knows about with no readable recap, and the reason why. */
+export interface AnalystPendingWeek {
+  season: number;
+  week: number;
+  nfl_weeks?: number[];
+  playoff_round?: number | null;
+  status: string;
+  message: string;
+}
+
+export function analystArchive(leagueId: string): Promise<{ editions: AnalystEdition[]; pending?: AnalystPendingWeek[] }> {
   return jsonFetch(`${BASE}/league/${leagueId}/analyst`);
 }
 

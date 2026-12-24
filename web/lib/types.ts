@@ -155,6 +155,9 @@ export interface LeagueCapabilities {
  *  received in trades, scored in live title-path games. */
 export interface BracketWatch {
   season: number;
+  /** True only once the final has a result. One team left in `alive` is not
+   *  proof: a finalist team with no current owner is not listed there. */
+  champion_decided?: boolean;
   entered: number;
   alive_count: number;
   alive: OwnerRef[];

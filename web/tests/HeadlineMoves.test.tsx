@@ -247,15 +247,30 @@ describe("HeadlineMoves — postseason phase", () => {
       />,
     );
     expect(
-      screen.getByText(/No owner has scored playoff points from a trade-acquired player yet/),
+      screen.getByText(/No owner has scored playoff points from a player acquired in a 2025 trade yet/),
     ).toBeInTheDocument();
   });
 
-  it("shows a real placeholder before the bracket is posted", () => {
+  it("does not crown one listed team while the final is undecided", () => {
+    // Mutation: read a single name as a title. A finalist with no current
+    // owner is missing from `alive`, so one name can be a team still playing.
+    render(<HeadlineMoves data={post({ alive_count: 1, alive: [owner("Tom")], champion_decided: false })} leagueId="L1" />);
+    expect(screen.queryByText(/champion/)).not.toBeInTheDocument();
+    expect(screen.getByText("Tom is still alive for the title.")).toBeInTheDocument();
+  });
+
+  it.each(["post", "draft", "offseason"] as const)("keeps a way to the weekly recaps in the %s phase", (phase) => {
+    // Mutation: link the archive from the regular-season lead alone.
+    render(<HeadlineMoves data={data({ phase, phase_week: phase === "post" ? 16 : null })} leagueId="L1" />);
+    expect(screen.getByRole("link", { name: /Browse weekly recaps/ })).toHaveAttribute("href", "/league/L1/analyst");
+  });
+
+  it("makes no promise of a bracket when the league has none", () => {
     render(<HeadlineMoves data={data({ phase: "post", phase_week: 15 })} leagueId="L1" />);
     expect(screen.getByText("Bracket watch")).toBeInTheDocument();
     expect(screen.getByText("Wk 15")).toBeInTheDocument();
-    expect(screen.getByText(/hasn't been posted yet/)).toBeInTheDocument();
+    expect(screen.getByText("The playoffs are here.")).toBeInTheDocument();
+    expect(screen.queryByText(/posted yet/)).not.toBeInTheDocument();
   });
 });
 

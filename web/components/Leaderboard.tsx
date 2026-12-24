@@ -170,7 +170,7 @@ function GmRowView({
       <Row className="grid-cols-[28px_minmax(0,1fr)_136px]">
         <span>{r.rank}</span>
         {/* Name → franchise page (primary). */}
-        <Link href={`/league/${leagueId}/owner/${r.user_id}`} className="min-w-0">
+        <Link href={`/league/${leagueId}/owner/${r.user_id}`} prefetch={false} className="min-w-0">
           <span
             className={`block truncate font-display text-name font-bold tracking-[var(--track-name)] text-ink ${
               isLast ? "text-dim" : "text-ink"

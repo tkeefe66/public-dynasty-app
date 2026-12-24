@@ -5,7 +5,7 @@ import { fmtDate, fmtDateShort } from "@/lib/format-date";
 import { tradeHeadline, pointsReading, type PointsReading } from "@/lib/trade-lead";
 import { Panel } from "./furniture/Panel";
 import { Row } from "./furniture/Row";
-import { WeekRecapLead } from "./WeekRecapLead";
+import { RecapFooter, WeekRecapLead } from "./WeekRecapLead";
 
 interface Props {
   data: DashboardResp;
@@ -285,8 +285,10 @@ function bracketWatchContent(data: DashboardResp): LeadContent {
     return {
       kicker: "Bracket watch",
       phaseNote,
-      headline: "The bracket hasn't been posted yet.",
-      body: "Once the first playoff game is played, this is where who's still alive — and whose traded pieces are deciding it — will show up.",
+      // True for every way this happens: Yahoo publishes no bracket at all, so
+      // "hasn't been posted yet" would still be on screen after the final.
+      headline: "The playoffs are here.",
+      body: "There is no bracket to show for this league. The weekly recaps cover the playoff games.",
       cells: [
         { label: "Alive", value: NO_FIGURE, text: NO_FIGURE_TEXT },
         { label: "Top seed", value: NO_FIGURE, text: NO_FIGURE_TEXT },
@@ -303,7 +305,9 @@ function bracketWatchContent(data: DashboardResp): LeadContent {
   // One survivor means the final is over and the title is decided; two means
   // the final is the game left. Anything else is still a field.
   const headline =
-    alive_count === 1
+    alive_count === 1 && watch.champion_decided === false
+      ? `${names[0]} is still alive for the title.`
+      : alive_count === 1
       ? `${names[0]} is your champion.`
       : alive_count === 2
         ? `${names[0]} and ${names[1]} are playing for it.`
@@ -316,12 +320,12 @@ function bracketWatchContent(data: DashboardResp): LeadContent {
     body: leader && pts != null ? (
       <>
         {entered} started the bracket. {leader.owner_name} leads the field with{" "}
-        {pts.toFixed(1)} playoff points from players acquired in trades.
+        {pts.toFixed(1)} playoff points from players acquired in {watch.season} trades.
       </>
     ) : (
       <>
         {entered} started the bracket. No owner has scored playoff points from a
-        trade-acquired player yet.
+        player acquired in a {watch.season} trade yet.
       </>
     ),
     cells: [
@@ -526,6 +530,10 @@ export function HeadlineMoves({ data, leagueId }: Props) {
         </div>
 
         <FigureStrip cells={lead.cells} />
+        {/* The only way into the recap archive. It used to exist in the regular
+            season lead alone, so the playoffs and the offseason had no route to
+            any recap. */}
+        <RecapFooter href={`/league/${leagueId}/analyst`} label="Browse weekly recaps" />
       </Panel>
     </section>
   );

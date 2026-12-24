@@ -49,4 +49,26 @@ describe("The Analyst", () => {
     expect(container.querySelector("script")).toBeNull();
     expect(container.querySelector("strong")?.textContent).toBe("Alice");
   });
+  it("names a two-week playoff round by both of its weeks", () => {
+    // Mutation: label a two-week final by its last week alone.
+    render(<AnalystArchive leagueId="123" editions={[{ ...editions[0], week: 17, nfl_weeks: [16, 17], playoff_round: 3 }]} />);
+    expect(screen.getByRole("heading", { name: "Weeks 16–17 · 2026" })).toBeInTheDocument();
+    expect(screen.getByText("Test League · Playoff round 3")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "2026 · Weeks 16–17" })).toHaveAttribute("href", "/league/123/analyst?edition=2026-17");
+  });
+  const pending = [{ season: 2026, week: 3, nfl_weeks: [3], status: "settling", message: "Scores are settling." }];
+  it("says why the newest week has no recap above the last readable one", () => {
+    // Mutation: show week 2 as the latest with no word about week 3.
+    render(<AnalystArchive leagueId="123" editions={editions} pending={pending} />);
+    expect(screen.getByRole("status")).toHaveTextContent("No recap yet for Week 3. Scores are settling.");
+    expect(screen.getByRole("heading", { name: "Heroes" })).toBeInTheDocument();
+    expect(screen.getAllByRole("link", { name: /2026 · Week/ })[0]).toHaveTextContent("Week 3 · no recap yet");
+  });
+  it("opens a held week to its reason, not another week or a generic wait", () => {
+    // Mutation: ignore the pending list when a held week is selected.
+    render(<AnalystArchive leagueId="123" editions={editions} pending={pending} selected="2026-3" />);
+    expect(screen.getByRole("heading", { name: "No recap yet for Week 3." })).toBeInTheDocument();
+    expect(screen.getByText("Scores are settling.")).toBeInTheDocument();
+    expect(screen.queryByText("Alice")).not.toBeInTheDocument();
+  });
 });

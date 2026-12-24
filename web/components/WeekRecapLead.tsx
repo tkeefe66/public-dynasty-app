@@ -3,6 +3,20 @@ import type { WeekRecap } from "@/lib/types";
 import { AnalystMasthead } from "./AnalystMasthead";
 import { Panel } from "./furniture/Panel";
 
+/** The way from a dashboard lead into the recap archive. */
+export function RecapFooter({ href, label }: { href: string; label: string }) {
+  return (
+    <AnalystMasthead compact>
+      <Link href={href} className="inline-flex min-h-tap w-full items-center justify-between gap-4 rounded-sm bg-bg px-4 py-3 font-display text-name font-bold text-ink transition-colors hover:bg-surface sm:w-auto">
+        {label}
+        <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" className="shrink-0">
+          <path d="M3 8h10M9 4l4 4-4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      </Link>
+    </AnalystMasthead>
+  );
+}
+
 /** Completed results tell the story; the publication footer opens the same edition. */
 export function WeekRecapLead({ recap, leagueId, week }: {
   recap?: WeekRecap | null;
@@ -71,14 +85,7 @@ export function WeekRecapLead({ recap, leagueId, week }: {
           </div>
         )}
 
-        <AnalystMasthead compact>
-          <Link href={href} className="inline-flex min-h-tap w-full items-center justify-between gap-4 rounded-sm bg-bg px-4 py-3 font-display text-name font-bold text-ink transition-colors hover:bg-surface sm:w-auto">
-            {recap ? `Read the Week ${recap.week} recap` : "Browse weekly recaps"}
-            <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" className="shrink-0">
-              <path d="M3 8h10M9 4l4 4-4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-          </Link>
-        </AnalystMasthead>
+        <RecapFooter href={href} label={recap ? `Read the Week ${recap.week} recap` : "Browse weekly recaps"} />
       </Panel>
     </section>
   );

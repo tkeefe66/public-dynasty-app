@@ -1,10 +1,11 @@
 import Link from "next/link";
 import { Panel } from "./furniture/Panel";
-import type { AnalystEdition } from "@/lib/api";
+import type { AnalystEdition, AnalystPendingWeek } from "@/lib/api";
 import { AnalystShare } from "./AnalystShare";
 import { AnalystSources } from "./AnalystSources";
 import { AnalystMasthead } from "./AnalystMasthead";
 import { RecapMedia } from "./RecapMedia";
+import { periodLabel } from "@/lib/recap-period";
 import type { RecapMediaInfo, RecapVideoStatus } from "@/lib/recap-media";
 
 // A small, deliberately text-only Markdown subset. Model output never becomes
@@ -39,8 +40,8 @@ export function Article({ markdown }: { markdown: string }) {
   </div>;
 }
 
-export function AnalystArchive({ leagueId, editions, selected, media, mediaError, videoStatus }: {
-  leagueId: string; editions: AnalystEdition[]; selected?: string;
+export function AnalystArchive({ leagueId, editions, pending = [], selected, media, mediaError, videoStatus }: {
+  leagueId: string; editions: AnalystEdition[]; pending?: AnalystPendingWeek[]; selected?: string;
   media?: { token?: string; mediaBase?: string; info: RecapMediaInfo }; mediaError?: boolean;
   videoStatus?: RecapVideoStatus;
 }) {
@@ -48,6 +49,15 @@ export function AnalystArchive({ leagueId, editions, selected, media, mediaError
   const edition = selected
     ? editions.find((item) => `${item.season}-${item.week}` === selected)
     : editions[0];
+  const newestFirst = (a: { season: number; week: number }, b: { season: number; week: number }) =>
+    b.season - a.season || b.week - a.week;
+  const weeks = [...editions.map((item) => ({ item, waiting: false })),
+    ...pending.map((item) => ({ item, waiting: true }))].sort((a, b) => newestFirst(a.item, b.item));
+  // The reader opened a week with no recap, or the newest known week has none
+  // yet. Both get the reason, never a silent gap.
+  const waiting = selected
+    ? edition ? undefined : pending.find((item) => `${item.season}-${item.week}` === selected)
+    : weeks[0]?.waiting ? weeks[0].item as AnalystPendingWeek : undefined;
   return <section className="pb-12">
     <Link href={`/league/${leagueId}`} className="inline-flex min-h-tap items-center text-dim hover:text-ink">
       ← League homepage
@@ -58,14 +68,14 @@ export function AnalystArchive({ leagueId, editions, selected, media, mediaError
     <div className="grid items-start gap-8 lg:grid-cols-[220px_minmax(0,1fr)]">
       <nav aria-label="Saved editions" className="min-w-0">
         <h2 className="mb-3 font-display text-title font-bold">Saved editions</h2>
-        {editions.length ? <div className="flex flex-wrap gap-2 lg:flex-col">
-          {editions.map((item) => {
-            const active = item === edition;
+        {weeks.length ? <div className="flex flex-wrap gap-2 lg:flex-col">
+          {weeks.map(({ item, waiting: noRecap }) => {
+            const active = item === edition || (!edition && item === waiting);
             return <Link key={`${item.season}-${item.week}`}
               href={`/league/${leagueId}/analyst?edition=${item.season}-${item.week}`}
               aria-current={active ? "page" : undefined}
               className={`inline-flex min-h-tap items-center rounded-pill px-4 py-2 text-sm transition-colors ${active ? "bg-stamp text-stamp-ink" : "text-body hover:bg-surface-sunk"}`}>
-              {item.season} · Week {item.week}
+              {item.season} · {periodLabel(item)}{noRecap ? " · no recap yet" : ""}
             </Link>;
           })}
         </div> : <p className="text-sm text-dim">No editions yet.</p>}
@@ -73,9 +83,12 @@ export function AnalystArchive({ leagueId, editions, selected, media, mediaError
       <Panel className="min-w-0">
         <article className="mx-auto max-w-[72ch] px-5 py-6 sm:px-8 sm:py-8">
           {edition ? <>
+            {waiting && <p role="status" className="mb-6 rounded-sm bg-surface-sunk px-4 py-3 text-sm text-body">
+              <strong>No recap yet for {periodLabel(waiting)}.</strong> {waiting.message}
+            </p>}
             <header className="mb-7 border-b border-rule pb-6">
-              <h2 className="font-display text-title font-bold">Week {edition.week} · {edition.season}</h2>
-              <p className="mt-2 text-body">{edition.league_name}</p>
+              <h2 className="font-display text-title font-bold">{periodLabel(edition)} · {edition.season}</h2>
+              <p className="mt-2 text-body">{edition.league_name}{edition.playoff_round ? ` · Playoff round ${edition.playoff_round}` : ""}</p>
               <p className="mt-3 text-sm text-dim">Published {new Date(edition.generated_at).toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "UTC" })} · AI-written from league results</p>
               <AnalystShare key={`${edition.season}-${edition.week}`} leagueId={leagueId} season={edition.season} week={edition.week} />
             </header>
@@ -89,6 +102,9 @@ export function AnalystArchive({ leagueId, editions, selected, media, mediaError
               <summary className="min-h-tap cursor-pointer text-sm text-dim">View original edition</summary>
               <Article markdown={edition.original_markdown} />
             </details>}
+          </> : waiting ? <>
+            <h2 className="font-display text-title font-bold">No recap yet for {periodLabel(waiting)}.</h2>
+            <p className="mt-4 text-prose leading-relaxed text-body">{waiting.message}</p>
           </> : <>
             <h2 className="font-display text-title font-bold">{selected ? "That edition is not available yet." : "The first edition is on its way."}</h2>
             <p className="mt-4 text-prose leading-relaxed text-body">Completed weeks become saved editions after the writing and factual review are finished. Each published recap stays here for the season and beyond.</p>

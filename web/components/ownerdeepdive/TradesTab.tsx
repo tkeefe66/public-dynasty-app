@@ -254,7 +254,7 @@ export function TradesTab({
                   Rule"). The entry carries the ground at its own height so it
                   stays a single tap target, and hover is the lit stripe. */}
               {shownTrades.map((t) => (
-                <Link key={t.trade_id} href={`/league/${leagueId}/trade/${t.trade_id}`}
+                <Link key={t.trade_id} href={`/league/${leagueId}/trade/${t.trade_id}`} prefetch={false}
                   className="block border-t border-rule hover:bg-surface-sunk" >
                   <Row role="row" className="grid-cols-[58px_1fr_64px_60px_60px_60px_68px_60px] items-center gap-2 ">
                     <div role="cell" className="text-dim">{whenLabel(t)}</div>
@@ -383,7 +383,7 @@ export function TradesTab({
 function DealCard({ leagueId, row, kind }: { leagueId: string; row: OwnerTradeRow; kind: "best" | "worst" }) {
   const best = kind === "best";
   return (
-    <Link href={`/league/${leagueId}/trade/${row.trade_id}`} className="block hover:bg-rule-lit">
+    <Link href={`/league/${leagueId}/trade/${row.trade_id}`} prefetch={false} className="block hover:bg-rule-lit">
       <div className="border-b border-rule pb-1.5 font-mono text-label uppercase tracking-[0.16em] text-dim">
         {best ? "Best heist" : "Worst beat"}
       </div>

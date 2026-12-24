@@ -50,6 +50,6 @@ export default async function AnalystPage({ params, searchParams }: {
     }
   }
   return <Shell><TopBar leagueId={params.id} />
-    <AnalystArchive leagueId={params.id} editions={editions} selected={searchParams.edition} media={media} mediaError={mediaError} videoStatus={videoStatus} />
+    <AnalystArchive leagueId={params.id} editions={editions} pending={data.pending} selected={searchParams.edition} media={media} mediaError={mediaError} videoStatus={videoStatus} />
   </Shell>;
 }
