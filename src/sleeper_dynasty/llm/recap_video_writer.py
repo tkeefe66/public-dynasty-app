@@ -7,9 +7,11 @@ from importlib import resources
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from sleeper_dynasty.engine.recap_review_findings import review_accepts, settle_review
 from sleeper_dynasty.engine.recap_video_claims import validate_script
 from sleeper_dynasty.engine.recap_narration import narration_chunks
 from sleeper_dynasty.llm.managed import DeniedClient
+from sleeper_dynasty.llm.recap_video_tables import GUIDANCE, video_tables
 
 log = logging.getLogger(__name__)
 
@@ -78,12 +80,18 @@ class ScriptHold(ValueError):
 
 
 class RecapVideoWriter:
-    def __init__(self, *, client=None, model="claude-sonnet-4-6", review_model="claude-sonnet-4-6", max_calls=4):
+    def __init__(self, *, client=None, model="claude-sonnet-4-6", review_model="claude-sonnet-4-6", max_calls=4,
+                 evidence_version=1):
         if max_calls not in (2, 4):
             raise ValueError("Script requires draft/review with at most one repair/review")
         self.client = client if client is not None else DeniedClient()
         self.model, self.review_model, self.max_calls = model, review_model, max_calls
         self.prompt = resources.files("sleeper_dynasty.llm.prompts").joinpath("recap_video.md").read_text()
+        # Saved paid requests replay byte for byte, so jobs prepared before the
+        # computed tables existed keep the prompt and evidence they started with.
+        self.tables = evidence_version >= 2
+        if self.tables:
+            self.prompt += "\n" + GUIDANCE
 
     def _call(self, stage, data):
         review = stage in (2, 4)
@@ -114,13 +122,15 @@ class RecapVideoWriter:
         # Caller supplies only server-owned, compact published-selection history.
         evidence = {"claims": claims, "published_article": published_article,
                     "recent_premises": (recent_premises or [])[:6]}
+        if self.tables:
+            evidence["score_tables"] = video_tables(claims)
         script = self._call(1, evidence)
         reviews = []
         for stage in (2, 4):
             number_issues = []
             errors = validate_script(script, claims, published_article, number_issues=number_issues)
             issues = [{"code": e, "segment_id": "script", "quote": "validation", "evidence": e}
-                      for e in errors if not e.startswith('spoken_number:')]
+                      for e in errors if not e.startswith(('spoken_number:', 'score_owner_swap:'))]
             issues.extend(number_issues)
             try:
                 narration_chunks(script)
@@ -137,13 +147,16 @@ class RecapVideoWriter:
             expected = {"opening", "closing", *[s["id"] for s in script["segments"]]}
             if set(verdict["checked_segment_ids"]) != expected:
                 raise ScriptHold([{"code": "review_incomplete"}])
-            issues.extend(verdict["issues"])
-            if not all(verdict["checks"].values()) or not verdict["approved"]:
-                if not verdict["issues"]:
-                    raise ScriptHold([{"code": "review_incomplete"}])
+            if (not all(verdict["checks"].values()) or not verdict["approved"]) and not verdict["issues"]:
+                raise ScriptHold([{"code": "review_incomplete"}])
             reviews.append(verdict)
-            if verdict["approved"] and all(verdict["checks"].values()) and not issues:
+            if not issues and review_accepts(script, claims, verdict):
                 return {**script, "reviews": reviews}
+            standing, settled = settle_review(script, claims, verdict, issues)
+            if settled:
+                log.info("Recap video review stage=%s rows settled without a repair=%s standing=%s",
+                    stage, len(settled), len(standing))
+            issues.extend(standing)
             if stage == self.max_calls:
                 log.warning("Recap video script held after stage=%s issues=%s", stage, [i["code"] for i in issues])
                 raise ScriptHold(issues)

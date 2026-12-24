@@ -269,3 +269,36 @@ async def test_phase_map_built_from_brackets(monkeypatch):
 
     # Roster 8 also in losers round 1 (week 15) → toilet
     assert phase.get((LID, 15, 8)) == "toilet"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("age,expected,pick", [(3, 8000, 6000), (40, 7000, 4100)])
+async def test_unreadable_price_board_never_mixes_sources(tmp_path, monkeypatch, age, expected, pick):
+    """A recent saved board stands in whole; an old one gives way whole, picks too."""
+    from datetime import date, timedelta
+
+    import app.services.grader_io as mod
+    from app.services.ktc_snapshot_store import KtcSnapshotStore
+    from sleeper_dynasty.models.player import KTCValue
+
+    async def _fc(*, dynasty=True):
+        return {"p_allen": {"superflex": 7000, "one_qb": 6000},
+                "pick:2028 1st": {"superflex": 4100, "one_qb": 4000}}
+    monkeypatch.setattr(mod, "fetch_ktc_values", AsyncMock(return_value={}))
+    monkeypatch.setattr(mod, "fetch_fantasycalc_values", _fc)
+    store = KtcSnapshotStore(cache_dir=tmp_path)
+    store.capture({
+        "josh allen": KTCValue(name="Josh Allen", normalized_name="josh allen", position="QB",
+                               superflex_value=8000, one_qb_value=7900),
+        "2028 1st": KTCValue(name="2028 1st", normalized_name="2028 1st", position="RDP",
+                             superflex_value=6000, one_qb_value=5800),
+    }, date.today() - timedelta(days=age))
+
+    out = await pull_supporting_data(
+        SimpleNamespace(get_nfl_state=AsyncMock(return_value={})), [],
+        players={"p_allen": {"full_name": "Josh Allen", "position": "QB"}}, snapshot_store=store)
+    assert out["ktc_by_player_id"]["p_allen"].superflex_value == expected
+    assert set(out["ktc_by_player_id"]) == {"p_allen"}
+    assert out["pick_value_table"][(2028, 1)].superflex_value == pick
+    assert len(out["warnings"]) == 1 and "KTC" not in out["warnings"][0]
+    assert len(store.list_dates()) == 1  # nothing stamped as today's price

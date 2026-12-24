@@ -77,16 +77,33 @@ async def finish(maker, scope, token, now, observations, recipient):
             same = item.get('progress') == old.get('progress') and item['status'] == old.get('status')
             count = old.get('unchanged', 0) + 1 if same and now - old.get('checked_at', now) >= 3500 else 0
             item.update(unchanged=count, checked_at=now)
-            if item['status'] == 'pending' and count >= 2:
+            # A read failure already carries its cause and what to do about it.
+            unread = not item.get('period') and (item.get('series_id') or item['key'] == 'monitor-source')
+            if item['status'] == 'pending' and count >= 2 and unread and item.get('reason'):
+                item['status'] = 'help'
+            elif item['status'] == 'pending' and count >= 2:
                 video_stalled = item.get('proof') and item.get('video', {}).get('enabled')
                 item.update(status='help', reason='enabled_video_stalled' if video_stalled else 'eligible_recap_stalled',
                             action='Review saved video preparation and publication in Admin; no additional AI calls are authorized'
                             if video_stalled else 'Investigate saved work; no additional AI calls are authorized')
+            # A hold that the next free import may clear is mailed only once it
+            # has outlasted the same two checks a stalled recap gets.
+            standing = (old.get('status') == 'help' and old.get('reason') == item.get('reason'))
+            item['help_checks'] = (old.get('help_checks', 0) + (now - old.get('checked_at', now) >= 3500)
+                                   if standing else 0)
+            # A league that cannot be read has no period, so its key names the
+            # week. The same failure next week is still the same problem.
+            alert_key = item['key']
+            if item.get('series_id') and not item.get('period'):
+                alert_key = next((p.get('alert_key') or p['key'] for p in previous.values()
+                    if p.get('series_id') == item['series_id'] and not p.get('period')
+                    and p.get('source_reason') == value.get('reason')), alert_key)
+                item.update(alert_key=alert_key, source_reason=value.get('reason'))
             # Retain pending's original status for consecutive comparisons.
             current[item['key']] = {**item, 'status': value['status']}
-            if item['status'] != 'help':
+            if item['status'] != 'help' or value.get('confirm') and item['help_checks'] < 2:
                 continue
-            ident = digest([scope, item['key'], item.get('reason'), item.get('action')])
+            ident = digest([scope, alert_key, item.get('reason'), item.get('action')])
             active.add(ident)
             existing = await db.get(RecapMonitorAlert, ident)
             if not existing:

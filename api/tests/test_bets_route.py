@@ -204,3 +204,12 @@ def test_unknown_and_cross_league_bet_404(client, db_maker):
     assert client.patch(
         f"/api/league/OTHER/bets/{bet_id}", json={"status": "void"}
     ).status_code == 404
+
+
+@pytest.mark.parametrize("field", [
+    "description", "amount_cents", "season", "side_a_owner_id", "side_b_owner_id", "made_at"])
+def test_clearing_a_required_field_is_refused_and_changes_nothing(client, db_maker, field):
+    # Mutation: write an explicit null through to a NOT NULL column (a 500).
+    made = _make_bet(client).json()
+    assert client.patch(f"/api/league/L1/bets/{made['id']}", json={field: None}).status_code == 422
+    assert client.get("/api/league/L1/bets").json()["bets"][0] == made

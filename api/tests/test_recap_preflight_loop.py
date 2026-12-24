@@ -1,0 +1,238 @@
+"""The free narrator check runs only for work that can use it.
+
+Production, 2026-12-09 to 12-24: 3234 checks prepared, 963 media worker leases
+and not one narration, because every admitted episode got a new check hourly.
+"""
+import json
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy import func, select
+
+from app.services.generation.commands import REWRITE
+from app.services.generation.models import (ContentArtifact, GenerationCandidate, GenerationControl,
+    GenerationOperation, GenerationPolicy)
+from app.services.generation.recap_models import RecapAttention, RecapEpisode, RecapStage
+from app.services.generation.store import digest, dump
+from app.services.recap_video import qualification as q, workflow as w
+
+
+async def ready_episode(maker, tmp_path, monkeypatch):
+    """One calibrated automatic league, one admitted week, real preflight rows."""
+    from tests.test_recap_video_script import seed
+    real = w.require_media_preflight
+    ident, _ = await seed(maker, tmp_path, monkeypatch)
+    evidence = await w.require_media_preflight(None, ident)
+    monkeypatch.setattr(w, "require_media_preflight", real)
+    monkeypatch.setattr(w, "PREFLIGHT_CONFIG", lambda: {"voice": "synthetic"})
+    monkeypatch.setenv("TRADE_GRADER_GENERATION_EXECUTION_EPOCH", "test-epoch")
+
+    async def validate(db, stage, result):
+        return evidence
+
+    async def calibration(db, series_id, season):
+        return SimpleNamespace(id="synthetic", actor_id="owner")
+
+    monkeypatch.setitem(w.RESULT_VALIDATORS, "preflight", validate)
+    monkeypatch.setattr(q, "calibration", calibration)
+    clock = SimpleNamespace(now=w.stamp())
+    monkeypatch.setattr(w, "stamp", lambda: clock.now)
+    async with maker.begin() as db:
+        policy = await db.get(GenerationPolicy, "app")
+        value = json.loads(policy.value_json)
+        value["features"]["recap_video"].update(mode="automatic", paused=False)
+        value["features"]["analyst"].update(mode="automatic", paused=False)
+        policy.value_json = json.dumps(value)
+        # The seeded script job belongs to another subject; move it aside.
+        (await db.get(GenerationOperation, "job")).state = "cancelled"
+        (await db.get(ContentArtifact, "article")).created_at = clock.now
+    return ident, clock
+
+
+async def preflights(maker):
+    async with maker() as db:
+        return (await db.scalars(select(RecapStage).where(RecapStage.kind == "preflight")
+            .order_by(RecapStage.revision))).all()
+
+
+async def run_worker(maker, clock):
+    """A media worker takes and completes one queued check, if there is one."""
+    async with maker.begin() as db:
+        lease = await w.claim_stage(db, "worker", {"preflight"}, clock.now)
+        if not lease:
+            return False
+        await w.complete_stage(db, **{k: lease[k] for k in ("stage_id", "generation", "epoch", "input_digest")},
+            result={"status": "ok", "asset_ids": [], "report": {}}, now=clock.now)
+        return True
+
+
+async def script_job(maker, ident, **fields):
+    async with maker.begin() as db:
+        db.add(GenerationOperation(**{**dict(id="script-job", kind="generation", feature="recap_video",
+            league_id="synthetic", series_id="series", actor_id="owner", actor_kind="scheduler",
+            subject="recap_video:" + ident, payload_json="{}", request_digest="x", authorization_key="first"), **fields}))
+        (await db.get(RecapEpisode, ident)).lifecycle = "scripting"
+
+
+@pytest.mark.asyncio
+async def test_an_article_that_cannot_be_used_prepares_no_check(maker, tmp_path, monkeypatch):
+    # Mutation: prepare the check before asking whether the article is usable.
+    ident, clock = await ready_episode(maker, tmp_path, monkeypatch)
+    async with maker.begin() as db:
+        (await db.get(RecapEpisode, ident)).article_digest = "no-such-article"
+    for _ in range(3):
+        await w.advance_media(maker)
+        clock.now += w.PREFLIGHT_MAX_AGE
+    assert await preflights(maker) == []
+    async with maker() as db:
+        # One steady reason, not a pair of reasons replacing each other hourly.
+        row = await db.scalar(select(RecapAttention).where(RecapAttention.episode_id == ident))
+        assert (row.state, row.reason) == ("needs_attention", "recap_article_unpublished")
+
+
+@pytest.mark.asyncio
+async def test_a_check_waiting_for_a_worker_is_not_replaced_and_its_hour_starts_when_done(
+        maker, tmp_path, monkeypatch):
+    # Mutation: age a queued check out while the controller waits for launch
+    # capacity, or count its hour from the request.
+    ident, clock = await ready_episode(maker, tmp_path, monkeypatch)
+    for _ in range(4):
+        await w.advance_media(maker)
+        clock.now += w.PREFLIGHT_MAX_AGE
+    rows = await preflights(maker)
+    assert [r.state for r in rows] == ["queued"]
+    assert await run_worker(maker, clock)
+    async with maker.begin() as db:
+        assert (await w.require_media_preflight(db, ident))["episode_id"] == ident
+    clock.now += w.PREFLIGHT_MAX_AGE
+    async with maker.begin() as db:
+        with pytest.raises(w.Held, match="media_qualification_expired"):
+            await w.require_media_preflight(db, ident)
+
+
+@pytest.mark.asyncio
+async def test_unused_checks_back_off_to_one_a_day(maker, tmp_path, monkeypatch):
+    # Mutation: renew hourly for a script nothing admits.
+    ident, clock = await ready_episode(maker, tmp_path, monkeypatch)
+    done = 0
+    for _ in range(7 * 24 * 2):
+        await w.advance_media(maker)
+        done += await run_worker(maker, clock)
+        clock.now += 1800
+    assert 7 <= done <= 12  # was 168
+    async with maker.begin() as db:
+        # New work starts the hourly pace again.
+        (await db.get(ContentArtifact, "article")).created_at = clock.now
+    clock.now += w.PREFLIGHT_MAX_AGE
+    await w.advance_media(maker)
+    assert await run_worker(maker, clock)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state,reason,expected", [
+    ("needs_attention", "execution_failed", 0), ("cancelled", "owner_cancelled", 0),
+    ("held", "recap_budget_combined_episode", 0), ("held", "media_qualification_expired", 1),
+    ("queued", "", 1), ("running", "", 1)])
+async def test_a_stopped_script_prepares_no_check(maker, tmp_path, monkeypatch, state, reason, expected):
+    # Mutation: keep checking for an episode whose script is dead or blocked by money.
+    ident, clock = await ready_episode(maker, tmp_path, monkeypatch)
+    await script_job(maker, ident, state=state, reason=reason)
+    await w.advance_media(maker)
+    assert len(await preflights(maker)) == expected
+
+
+@pytest.mark.asyncio
+async def test_an_open_safety_stop_prepares_no_check(maker, tmp_path, monkeypatch):
+    # Mutation: spend worker launches while no script may be written.
+    ident, clock = await ready_episode(maker, tmp_path, monkeypatch)
+    async with maker.begin() as db:
+        (await db.get(GenerationControl, "global")).breakers_json = dump({"recap_video": {"failures": 3, "open": True}})
+    await w.advance_media(maker)
+    assert await preflights(maker) == []
+
+
+@pytest.mark.asyncio
+async def test_a_script_closed_for_rewriting_is_offered_again(maker, tmp_path, monkeypatch):
+    # Mutation: leave the episode in "scripting", where nothing ever offers it
+    # (weeks 9 to 12 and 14: five closures, no rewrite).
+    from app.services.generation import worker
+    from app.services.generation.models import LeagueSeries
+    ident, clock = await ready_episode(maker, tmp_path, monkeypatch)
+    async with maker.begin() as db:
+        series = await db.get(LeagueSeries, "series")
+        series.name, series.activated_at = "Rico's Roughnecks", 1
+    await w.advance_media(maker)
+    assert await run_worker(maker, clock)
+    await w.advance_media(maker)
+    async with maker.begin() as db:
+        candidate = await db.scalar(select(GenerationCandidate))
+        assert candidate.eligible_at > 0
+        candidate.eligible_at = 0  # admission took it
+    await script_job(maker, ident, state="cancelled", reason=REWRITE, updated_at=clock.now)
+    await w.advance_media(maker)
+    async with maker() as db:
+        assert (await db.get(RecapEpisode, ident)).lifecycle == "ready"
+        candidate = await db.scalar(select(GenerationCandidate))
+        assert candidate.eligible_at > 0 and candidate.hold == ""
+        offered = await worker.automatic_candidates(db)
+        assert [key.endswith(":rewrite1") for _, key in offered] == [True]
+
+
+async def change_schedule_label(maker, ident, *, points=None):
+    """The episode is observed again; the article is not rewritten."""
+    from app.services.generation.recap_models import RecapObservation
+    async with maker.begin() as db:
+        episode = await db.get(RecapEpisode, ident)
+        old = await db.get(RecapObservation, episode.latest_observation_id)
+        source = json.loads(old.snapshot_json)
+        article = await db.get(ContentArtifact, "article")
+        payload = json.loads(article.payload_json)
+        payload["facts"] = {**(payload.get("facts") or {}), "source_snapshot": json.loads(old.snapshot_json)}
+        article.payload_json, article.digest = dump(payload), digest(payload)
+        article.facts_json = dump({"recap_facts_digest": "the digest it was written under"})
+        source["schedule_revision"] = "revised"
+        if points:
+            week = source["scores"]["4"]
+            week[0]["points"] = points
+        episode.article_digest, episode.source_digest = article.digest, digest(source)
+        old.snapshot_json, old.snapshot_digest = dump(source), digest(source)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("points", [None, "1.01"])
+async def test_only_a_change_the_article_used_blocks_its_video(maker, tmp_path, monkeypatch, points):
+    # Mutation: compare only the two digests (week 13 blocked for two weeks), or
+    # accept an article whose scores really changed.
+    from app.services.recap_video.contracts import _published_article
+    ident, clock = await ready_episode(maker, tmp_path, monkeypatch)
+    await change_schedule_label(maker, ident, points=points)
+    async with maker.begin() as db:
+        episode = await db.get(RecapEpisode, ident)
+        if points:
+            with pytest.raises(w.Held, match="recap_article_facts_changed|recap_text_source"):
+                await _published_article(db, episode)
+        else:
+            assert (await _published_article(db, episode))["artifact_id"] == "article"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reviewed", [True, False])
+async def test_an_article_delivered_before_its_episode_is_attached_once_reviewed(
+        maker, tmp_path, monkeypatch, reviewed):
+    # Mutation: never look again, or attach an article with no review behind it.
+    from app.services.recap_video import text_authority
+    ident, clock = await ready_episode(maker, tmp_path, monkeypatch)
+
+    async def review(db, episode):
+        if not reviewed:
+            raise w.Held("recap_text_original_review_required")
+        return await db.get(ContentArtifact, "article"), {}, None
+
+    monkeypatch.setattr(text_authority, "reviewed_article", review)
+    async with maker.begin() as db:
+        (await db.get(RecapEpisode, ident)).article_digest = ""
+    await w.advance_media(maker)
+    async with maker() as db:
+        bound = (await db.get(RecapEpisode, ident)).article_digest
+        assert bool(bound) is reviewed
+        assert await db.scalar(select(func.count()).select_from(RecapStage)) == int(reviewed)

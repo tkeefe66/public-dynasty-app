@@ -245,6 +245,67 @@ def test_profile_value_requires_matching_identity():
     assert parse_ktc_profile("<html>unavailable</html>", expected) is None
 
 
+def _board(n: int = 200) -> list[dict]:
+    from sleeper_dynasty.util.name_match import normalize_player_name
+
+    # Letters only: names are compared after punctuation and digits go.
+    rows = [_make_player(f"Runner {chr(97 + i // 26)}{chr(97 + i % 26)}x", "RB", 9000 - i, 8000 - i)
+            for i in range(n)]
+    assert len({normalize_player_name(r["playerName"]) for r in rows}) == n
+    return rows
+
+
+def _serve(monkeypatch, handler):
+    import httpx
+
+    from sleeper_dynasty.api import ktc
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(ktc.httpx, "AsyncClient",
+                        lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setattr(ktc, "_retry_at", 0.0)
+    return ktc
+
+
+@pytest.mark.asyncio
+async def test_a_board_of_two_profiles_is_a_failed_fetch(monkeypatch, caplog):
+    """Production, December 2026: the rankings list was unreadable and the two
+    configured profiles came back alone, so 2 prices were mixed with 423 from
+    another source."""
+    import httpx
+
+    raw = {**_make_player("Example Reserve", "TE", 276, 212), "slug": "example-reserve"}
+    monkeypatch.setenv("KTC_SUPPLEMENTAL_PROFILES", json.dumps(
+        [{"slug": "example-reserve", "name": "Example Reserve", "position": "TE"}]))
+    requests = []
+
+    def handler(request):
+        requests.append(request.url.path)
+        if "/players/" in request.url.path:
+            return httpx.Response(200, text="<script>var player = " + json.dumps(raw) + ";</script>")
+        return httpx.Response(200, text=(
+            "<title>Dynasty Rankings</title><script>var playersArray = [];var leagueType = {\"a\":1};</script>"
+            '<script id="ktc-players" type="application/json">[{"n":"Example","v":1}]</script>'))
+
+    ktc = _serve(monkeypatch, handler)
+    with caplog.at_level("INFO"):
+        assert await ktc.fetch_ktc_values() == {}
+        assert await ktc.fetch_ktc_values() == {}
+    assert len(requests) == 2  # both pages once: no profiles, no second try
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    for clue in ("status=200", "length=", "Dynasty Rankings", "playersArray: list(0)",
+                 "script#ktc-players", "list(1) of {n,v}"):
+        assert clue in warnings[0]
+
+
+def test_finds_the_player_list_in_a_renamed_container():
+    players = _board(3)
+    for html in ("<script>window.boardData = " + json.dumps({"rows": players}) + ";</script>",
+                 '<script id="state" type="application/json">' + json.dumps({"p": {"q": players}}) + "</script>"):
+        assert len(parse_ktc_html(html)) == 3
+
+
 @pytest.mark.asyncio
 async def test_fetches_configured_profile_without_overriding_ranked_value(monkeypatch):
     import httpx
@@ -270,18 +331,19 @@ async def test_fetches_configured_profile_without_overriding_ranked_value(monkey
             return httpx.Response(
                 200, text="<script>var player = " + json.dumps(raw) + ";</script>"
             )
-        return httpx.Response(200, text=_make_html([]))
+        return httpx.Response(200, text=_make_html(_board()))
 
     monkeypatch.setattr(
         ktc.httpx,
         "AsyncClient",
         lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw),
     )
+    monkeypatch.setattr(ktc, "_retry_at", 0.0)
     values = await ktc.fetch_ktc_values()
     assert values["example reserve"].superflex_value == 276
     assert len(requests) == 3
     raw["position"] = "RB"
-    assert await ktc.fetch_ktc_values() == {}
+    assert "example reserve" not in await ktc.fetch_ktc_values()
 
 
 def test_malformed_profile_value_blob_does_not_abort_import():

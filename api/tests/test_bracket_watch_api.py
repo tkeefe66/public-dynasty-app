@@ -118,3 +118,29 @@ def test_missing_seed_leaves_the_seed_cell_unnamed():
     watch = _bracket_watch(_entry(bracket_watch=unseeded), "post", ROWS)
     assert watch.top_seed_owner is None
     assert watch.top_seed is None
+
+
+# --- 5. the bracket's own season -----------------------------------------
+def test_leader_belongs_to_this_postseason_whatever_year_is_selected():
+    # Mutation: read the leader off the "all" or 2024 rows and print a career
+    # total as this postseason's figure.
+    entry = _entry(bracket_watch=WATCH, resolved_trades=[
+        {"trade": {"transaction_id": "t25", "season": 2025}, "sides": {}},
+        {"trade": {"transaction_id": "t24", "season": 2024}, "sides": {}}],
+        grades={"t25": {"received_ktc": {"u1": 0}, "production_playoff": {"u1": 12.5}},
+                "t24": {"received_ktc": {"u5": 0}, "production_playoff": {"u5": 400.0}}})
+    for year in ("all", 2024):
+        watch = _bracket_watch(entry, "post", ROWS, year)
+        assert watch.playoff_points_leader.user_id == "u1"
+        assert watch.playoff_points == 12.5
+    assert _bracket_watch(entry, "post", ROWS, 2025).playoff_points == 284.6
+
+
+def test_champion_is_decided_by_the_final_not_by_the_count_left():
+    # Mutation: treat one listed survivor as proof. An ownerless finalist is
+    # not listed, so the count reaches one before the final is played.
+    one = {**WATCH, "alive": ["u1"], "alive_count": 1}
+    pending = _entry(bracket_watch=one, season_records={"2025": {"u1": {"rounds_won": 2}}})
+    assert _bracket_watch(pending, "post", ROWS).champion_decided is False
+    final = _entry(bracket_watch=one, season_records={"2025": {"u1": {"champion": True}}})
+    assert _bracket_watch(final, "post", ROWS).champion_decided is True

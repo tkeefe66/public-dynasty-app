@@ -79,6 +79,15 @@ def compute_rating_signals(
             for rank, row in enumerate(rows, 1):
                 row.rank = rank
             standings_by_season[int(season)] = rows
+        elif (supporting.get("median_game_by_league") or {}).get(lg):
+            # No provider record to read, so count the weekly median result
+            # here. ``weeks_played`` stays the number of weeks, not of results.
+            observed_weeks_by_season[int(season)] = {
+                row.owner_id: row.wins + row.losses + row.ties
+                for row in standings_by_season[int(season)]}
+            standings_by_season[int(season)] = standings_as_of(
+                matchups, league_id=lg, through_week=pws - 1,
+                playoff_week_start=pws, roster_to_user=r2u, median_game=True)
         all_play_by_season[int(season)] = all_play_win_pct(
             matchups, league_id=lg, playoff_week_start=pws, roster_to_user=r2u)
         brackets_by_season[int(season)] = bracket_results(

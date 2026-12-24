@@ -202,3 +202,45 @@ def test_all_play_win_pct_skips_rosters_with_no_played_weeks():
     out = all_play_win_pct(
         {}, league_id="L", playoff_week_start=15, roster_to_user={1: "ua"})
     assert out == {}
+
+
+def _median_league():
+    """A real 16-team season where each week also counts a median result."""
+    import json
+    from pathlib import Path
+
+    raw = json.loads((Path(__file__).parent / "fixtures/median_league_season.json").read_text())
+    matchups = {}
+    for week, rows in raw["weeks"].items():
+        by_match = {}
+        for rid, mid, pts in rows:
+            by_match.setdefault(mid, []).append((rid, pts))
+        for (a, pa), (b, pb) in by_match.values():
+            matchups[("L", int(week), a)] = {"team_points": pa, "opponent_points": pb}
+            matchups[("L", int(week), b)] = {"team_points": pb, "opponent_points": pa}
+    return matchups, raw["records"]
+
+
+def test_median_game_reproduces_sleepers_own_records():
+    matchups, records = _median_league()
+    kwargs = dict(league_id="L", through_week=14, playoff_week_start=15,
+                  roster_to_user={int(r): r for r in records})
+    rows = standings_as_of(matchups, median_game=True, **kwargs)
+    assert {str(r.roster_id): [r.wins, r.losses, r.ties] for r in rows} == {
+        rid: rec[:3] for rid, rec in records.items()}
+    # Points stay head-to-head: the median game scores nothing.
+    assert all(abs(r.points_for - records[str(r.roster_id)][3]) < 0.02 for r in rows)
+    assert standings_as_of(matchups, **kwargs)[0].wins == 12  # matchups alone
+
+
+def test_median_game_ties_a_score_on_the_median():
+    matchups = {
+        ("L", 1, 1): {"team_points": 100.0, "opponent_points": 90.0},
+        ("L", 1, 2): {"team_points": 90.0, "opponent_points": 100.0},
+        ("L", 1, 3): {"team_points": 90.0, "opponent_points": 80.0},
+        ("L", 1, 4): {"team_points": 80.0, "opponent_points": 90.0},
+    }
+    rows = {r.roster_id: (r.wins, r.losses, r.ties) for r in standings_as_of(
+        matchups, league_id="L", through_week=1, playoff_week_start=2,
+        roster_to_user={}, median_game=True)}
+    assert rows == {1: (2, 0, 0), 2: (0, 1, 1), 3: (1, 0, 1), 4: (0, 2, 0)}

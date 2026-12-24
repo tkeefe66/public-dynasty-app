@@ -25,7 +25,7 @@ def test_results_packet_is_private_until_roast_revision(tmp_path):
 def test_archive_route_hides_results_packets(client, tmp_path, monkeypatch):
     monkeypatch.setattr("app.routes.analyst.get_cache_dir", lambda: tmp_path)
     AnalystStore(tmp_path).save("123", packet())
-    assert client.get("/api/league/123/analyst").json() == {"editions": []}
+    assert client.get("/api/league/123/analyst").json() == {"editions": [], "pending": []}
 
 
 def test_existing_share_cannot_resolve_results_packet(tmp_path):

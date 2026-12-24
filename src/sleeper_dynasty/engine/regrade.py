@@ -141,7 +141,7 @@ def build_became_grade(
                 pid = a["player_id"]
                 v = ktc_values.get(pid)
                 if v is None:
-                    log.warning("became: no KTC value for terminal player %s", pid)
+                    log.debug("became: no KTC value for terminal player %s", pid)
                 a_ktc = _from_ktc(v, fmt)
                 common = dict(
                     trade=root_trade, matchups=matchups,

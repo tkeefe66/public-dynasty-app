@@ -136,8 +136,13 @@ async def fresh_attempt(db, job, control, now: int) -> str:
     if len(attempts) != job.calls or any(
             row.state in UNRESOLVED or row.cost_microusd is None for row in attempts):
         return ""  # an unsettled charge: writing again could pay twice
-    written = await db.scalar(select(func.count()).select_from(GenerationOperation).where(
-        GenerationOperation.subject == job.subject, GenerationOperation.kind == "generation"))
+    tries = select(func.count()).select_from(GenerationOperation).where(
+        GenerationOperation.subject == job.subject, GenerationOperation.kind == "generation")
+    if job.feature == "analyst" and job.candidate_key:
+        # A recap rewritten because its week's scores were corrected is new
+        # work with its own bound; it does not use up tries at this version.
+        tries = tries.where(GenerationOperation.candidate_key == job.candidate_key)
+    written = await db.scalar(tries)
     if written >= MAX_WRITES:
         return ""
     from app.services.generation.planner import history_allowed

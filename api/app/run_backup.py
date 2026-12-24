@@ -48,6 +48,9 @@ def main(argv=None, *, _run=_run) -> int:
 
     settings = get_settings()
     logging.basicConfig(level=settings.log_level)
+    # One line per outgoing request passed the host's 500 lines a second during
+    # a refresh, and it dropped the messages that mattered along with them.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     from app.services.recap_video.public_logging import install as redact_share_logs
     redact_share_logs()
     if not settings.backup_configured:

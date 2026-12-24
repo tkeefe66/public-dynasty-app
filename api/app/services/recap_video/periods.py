@@ -60,8 +60,11 @@ def scoring_period(week: int, settings: dict, bracket: dict) -> dict:
     if settings.get("playoff_teams", settings.get("num_playoff_teams")) not in (4, 6, 8):
         raise ValueError("playoff_format_unsupported")
     rounds = [max((e.get("r", 0) for e in bracket.get(name, [])), default=0) for name in ("winners", "losers")]
-    total = max(rounds)
-    if not total or (kind == 1 and len({r for r in rounds if r}) > 1):
+    # A two-week final makes the brackets run on different weeks whenever one
+    # has more rounds than the other. The title bracket then sets the calendar;
+    # build_participants leaves out the other bracket's straddling games.
+    total = rounds[0] if kind == 1 and rounds[0] else max(rounds)
+    if not total:
         raise ValueError("playoff_round_timing_unsupported")
     for r in range(1, total + 1):
         weeks = weeks_for_round(r, start, kind, total)
@@ -155,12 +158,18 @@ def build_participants(rosters: list, scores: dict, bracket: dict, period: dict)
             if period.get("round_type") not in (0, 1, 2):
                 raise ValueError("playoff_rules_unknown")
             round_no = period["round"]
-            finished, future = set(), set()
+            finished, future, bracketed, straddling = set(), set(), set(), []
+            rules = period.get("rules") or {}
+            # Sleeper's toilet bowl (playoff_type 0) advances the LOWER score,
+            # and its bracket "w" names the team that advances, not the team
+            # that won the game. A consolation bracket (1) names the winner.
+            toilet_bowl = period.get("playoff_type", rules.get("playoff_type")) == 0
             for name in ("winners", "losers"):
                 entries = bracket.get(name)
                 if not isinstance(entries, list):
                     raise ValueError("bracket_unavailable")
                 index = {e["m"]: e for e in entries}
+                bracket_rounds = max((e["r"] for e in entries if type(e.get("r")) is int), default=0)
                 if len(index) != len(entries):
                     raise ValueError("bracket_conflict")
                 def resolve(value):
@@ -183,7 +192,20 @@ def build_participants(rosters: list, scores: dict, bracket: dict, period: dict)
                             raise ValueError("bracket_conflict")
                     if any(s is not None and s not in ids for s in slots):
                         raise ValueError("bracket_conflict")
-                    if r < round_no:
+                    bracketed.update(s for s in slots if s is not None)
+                    if period["round_type"] == 1:
+                        # This bracket's own calendar decides which of its rounds
+                        # belong to the period; its final is the two-week one.
+                        played = weeks_for_round(r, weeks[0] - round_no + 1, 1, bracket_rounds)
+                        if played != weeks and set(played) & set(weeks):
+                            if None in slots or len(set(slots)) != 2:
+                                raise ValueError("round_unresolved")
+                            straddling.append(slots)
+                            continue
+                        order = 0 if played == weeks else -1 if played[-1] < weeks[0] else 1
+                    else:
+                        order = (r > round_no) - (r < round_no)
+                    if order < 0:
                         # A completed semifinal does not prove that its loser
                         # has no placement game. Only an explicit placement
                         # result fixes both participants' final bracket ranks.
@@ -191,7 +213,7 @@ def build_participants(rosters: list, scores: dict, bracket: dict, period: dict)
                                 and entry.get("w") in slots and entry.get("l") in slots
                                 and entry.get("w") != entry.get("l") and None not in slots):
                             finished.update(slots)
-                    elif r > round_no:
+                    elif order > 0:
                         future.update(s for s in slots if s is not None)
                     else:
                         if None in slots or len(set(slots)) != 2:
@@ -200,11 +222,22 @@ def build_participants(rosters: list, scores: dict, bracket: dict, period: dict)
                             raise ValueError("bracket_conflict")
                         state = "consolation" if name == "losers" else "title" if entry.get("p") in (None, 1) else "placement"
                         statuses.update(dict.fromkeys(slots, state))
-                        pairs.append({"rosters": slots, "status": state, "source_id": f"{name}:{entry['m']}",
-                            "winner": entry.get("w"), "loser": entry.get("l")})
+                        pair = {"rosters": slots, "status": state, "source_id": f"{name}:{entry['m']}",
+                            "winner": entry.get("w"), "loser": entry.get("l")}
+                        if name == "losers" and toilet_bowl:
+                            pair.update(winner=entry.get("l"), loser=entry.get("w"), lower_score_advances=True)
+                        pairs.append(pair)
+            for slots in straddling:
+                if any(s in statuses for s in slots):
+                    raise ValueError("bracket_conflict")
+                statuses.update(dict.fromkeys(slots, "other_schedule"))
             for rid in ids:
                 if rid not in statuses:
-                    statuses[rid] = "bye" if rid in future else "season_finished" if rid in finished else "unknown"
+                    idle = all(by_week[w][rid].get("matchup_id") is None for w in weeks)
+                    # A four-team playoff in a ten-team league can leave teams
+                    # out of both brackets. No entry and no game is positive proof.
+                    statuses[rid] = ("bye" if rid in future else "season_finished" if rid in finished
+                                     else "not_scheduled" if rid not in bracketed and idle else "unknown")
             if "unknown" in statuses.values():
                 raise ValueError("participant_status_unknown")
             for rid, status in statuses.items():
@@ -212,12 +245,16 @@ def build_participants(rosters: list, scores: dict, bracket: dict, period: dict)
                     raise ValueError("pairing_conflict")
         # Every raw competitive pairing must be exactly one supported pair;
         # matching IDs within a pair alone misses IDs shared by extra owners.
+        elsewhere = {rid for rid, status in statuses.items() if status == "other_schedule"}
         for w in weeks:
             groups = defaultdict(set)
             for row in by_week[w].values():
                 if row.get("matchup_id") is not None:
                     groups[row["matchup_id"]].add(row["roster_id"])
-            if {frozenset(g) for g in groups.values()} != {frozenset(p["rosters"]) for p in pairs}:
+            # A game that straddles this period is left out whole; one side of it
+            # paired with anybody else still conflicts.
+            if ({frozenset(g) for g in groups.values() if not (len(g) == 2 and g <= elsewhere)}
+                    != {frozenset(p["rosters"]) for p in pairs}):
                 raise ValueError("pairing_conflict")
         for pair in pairs:
             totals = []
@@ -247,6 +284,11 @@ def build_participants(rosters: list, scores: dict, bracket: dict, period: dict)
             if phase == "post":
                 if pair.get("winner") not in pair["rosters"] or pair.get("loser") not in pair["rosters"] or pair["winner"] == pair["loser"]:
                     raise ValueError("round_unresolved")
+                if pair.get("lower_score_advances") and totals[0] != totals[1]:
+                    # Points decide the game. Which side a toilet bowl entry
+                    # moves on is not a result, so it is never checked as one.
+                    order = 0 if totals[0] > totals[1] else 1
+                    pair["winner"], pair["loser"] = pair["rosters"][order], pair["rosters"][1 - order]
                 if totals[0] != totals[1] and pair["winner"] != pair["rosters"][0 if totals[0] > totals[1] else 1]:
                     raise ValueError("round_result_conflict")
                 if totals[0] == totals[1]:

@@ -14,7 +14,6 @@ from copy import deepcopy
 from dataclasses import fields, replace
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
-from statistics import median
 
 from app.services.chain_cache import ChainCacheEntry
 from app.services.franchise_redesign import live_ratings
@@ -186,6 +185,7 @@ def historical_standings(
         through_week=playoff_start - 1,
         playoff_week_start=playoff_start,
         roster_to_user=roster_to_user,
+        median_game=median_game,
     )
     for week in range(1, playoff_start):
         weekly = {
@@ -201,14 +201,6 @@ def historical_standings(
             raise ValueError(
                 "Regular-season matchup evidence is incomplete or invalid."
             )
-        scores = {rid: row["team_points"] for rid, row in weekly.items()}
-        if median_game:
-            midpoint = median(scores.values())
-            for row in rows:
-                value = scores[row.roster_id]
-                row.wins += int(value > midpoint)
-                row.losses += int(value < midpoint)
-                row.ties += int(value == midpoint)
     return rows
 
 

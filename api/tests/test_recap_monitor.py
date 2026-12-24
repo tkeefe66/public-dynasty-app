@@ -157,3 +157,43 @@ async def test_successful_source_read_retires_transient_outage(maker):
     await finish(maker,'scope',token,3701,[dict(key='edition',status='complete')],'recipient')
     async with maker() as db:
         assert 'monitor-source' not in json.loads((await db.get(RecapMonitorState,'weekly-recaps')).state_json)['observations']
+
+
+async def _cycles(maker, steps):
+    from sqlalchemy import select
+    from app.services.recap_monitor.models import RecapMonitorAlert
+    from app.services.recap_monitor.state import claim, finish, initialize
+    await initialize(maker, 'scope', 100)
+    counts = []
+    for n, items in enumerate(steps):
+        now = 100 + n * 3601
+        token = await claim(maker, 'scope', now)
+        assert token
+        await finish(maker, 'scope', token, now, items, 'recipient')
+        async with maker() as db:
+            counts.append(len((await db.scalars(select(RecapMonitorAlert))).all()))
+    return counts
+
+
+@pytest.mark.asyncio
+async def test_a_hold_that_clears_by_itself_is_never_mailed(maker):
+    hold = dict(key='s:2026:7', series_id='s', period={'period_id': '7'}, status='help',
+                reason='source_error', action='Inspect', confirm=True)
+    clear = {**hold, 'status': 'pending', 'reason': 'x', 'progress': 'moved'}
+    assert await _cycles(maker, [[hold], [hold], [clear], [hold], [hold], [hold]]) == [0, 0, 0, 0, 0, 1]
+
+
+@pytest.mark.asyncio
+async def test_the_same_read_failure_next_week_is_not_mailed_again(maker):
+    import json
+    from sqlalchemy import select
+    from app.services.recap_monitor.models import RecapMonitorAlert
+
+    def failure(week, reason='source_or_authority_unavailable'):
+        return [dict(key=f's:2026:{week}', series_id='s', status='pending', reason=reason,
+                     progress=reason, action='Review source access')]
+    counts = await _cycles(maker, [failure(14)] * 3 + [failure(15)] * 3 + [failure(16)] * 3)
+    assert counts == [0, 0, 1, 1, 1, 1, 1, 1, 1]
+    async with maker() as db:
+        saved = json.loads((await db.scalar(select(RecapMonitorAlert))).payload_json)
+    assert (saved['reason'], saved['action']) == ('source_or_authority_unavailable', 'Review source access')

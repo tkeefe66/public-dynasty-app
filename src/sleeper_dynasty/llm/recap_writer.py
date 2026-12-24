@@ -35,8 +35,8 @@ REQUEST_TIMEOUT_SECONDS = 300.0
 # Full matchup recaps plus standings, bets and outlook can exceed 4096 tokens.
 MAX_TOKENS = 8192
 REVIEW_MAX_TOKENS = 8192
-REVIEW_GROUNDING_VERSION = "recap-owner-evidence-v6"
-REVIEW_GROUNDING_VERSIONS = ("recap-owner-evidence-v1", "recap-owner-evidence-v2", "recap-owner-evidence-v3", "recap-owner-evidence-v4", "recap-owner-evidence-v5", REVIEW_GROUNDING_VERSION)
+REVIEW_GROUNDING_VERSION = "recap-owner-evidence-v7"
+REVIEW_GROUNDING_VERSIONS = ("recap-owner-evidence-v1", "recap-owner-evidence-v2", "recap-owner-evidence-v3", "recap-owner-evidence-v4", "recap-owner-evidence-v5", "recap-owner-evidence-v6", REVIEW_GROUNDING_VERSION)
 # Saved requests replay byte-for-byte under their own version, so every newer
 # rule is added for the newer versions only.
 _V2_UP = REVIEW_GROUNDING_VERSIONS[1:]
@@ -44,6 +44,7 @@ _V3_UP = REVIEW_GROUNDING_VERSIONS[2:]
 _V4_UP = REVIEW_GROUNDING_VERSIONS[3:]
 _V5_UP = REVIEW_GROUNDING_VERSIONS[4:]
 _V6_UP = REVIEW_GROUNDING_VERSIONS[5:]
+_V7_UP = REVIEW_GROUNDING_VERSIONS[6:]
 EDITORIAL_GUIDANCE = """
 Audit arithmetic and attribution across the WHOLE article, including jokes and previews.
 Compute named-player subtotals before comparing them: a QB at 12 plus a TE
@@ -103,6 +104,33 @@ Reviewer: check each such claim by looking it up in score_tables. A claim that
 matches score_tables is supported. Quote the score_tables value in evidence and
 never replace it with your own recount.
 """
+# Rejections logged 2026-12-09 to 2026-12-24, after score_tables existed: counts at
+# thresholds the table does not have, subtotals of several starters, guesses
+# about who "would have" beaten whom or plays whom next, and reviewers who
+# rejected a true comparison (29.8 is above 29).
+COMPARISON_GUIDANCE = """
+Writer: the results carry the story, not the counting. In the whole article use
+at most four counts or ranks, each copied from score_tables. Never add several
+starters' scores into a subtotal. Never use a starter threshold that is not
+listed in score_tables. For "below" or "under" use starters_below, never
+starters_at_or_above. An empty slot is a starter that scored zero.
+Do not say who advances, who is eliminated, who plays whom next, or what a
+bracket position means unless a matchup row or a named bracket entry states it.
+In a matchup row with bracket_note, follow that note.
+Reviewer: compare the two numbers digit by digit before calling a comparison
+wrong. 29.8 is above 29, 35.45 is not below 35, and 22.02 is over 22. "Over",
+"above", "cleared" and "topped" N are true for any score greater than N. A claim
+that is true needs status supported, even when a different phrasing would be
+better. When a count or subtotal is wrong, say so and ask for the claim to be
+removed; do not offer another count of your own.
+"""
+# Added to a correction request only. Swapping one miscount for another is how
+# a draft failed three reviews in a row.
+CORRECTION_GUIDANCE = (
+    "When a finding disputes a count, rank, subtotal, threshold or hypothetical comparison, "
+    "delete that claim and name the specific scores instead. Never answer it with a different "
+    "count, rank or subtotal.\n"
+)
 # Append only for v2. The v1 prompt file and evidence layout are paid-receipt contracts.
 USAGE_UNIT_GUIDANCE = """
 The player_usage index labels the exact unit of each saved usage field.
@@ -254,7 +282,7 @@ def _claim_evidence(packet: dict, version: str) -> dict:
         }
     if version in _V6_UP:
         from sleeper_dynasty.llm.recap_score_tables import score_tables
-        evidence['score_tables'] = score_tables(packet)
+        evidence['score_tables'] = score_tables(packet, below=version in _V7_UP)
     return evidence
 
 
@@ -450,6 +478,16 @@ def require_scoring_claims(text: str, facts, outlook=None) -> None:
             raise ValueError(f'Analyst scoring claim {label.group()!r} conflicts with saved rec={reception}; refusing publication')
 
 
+def scoring_findings(text: str, facts, outlook=None) -> list[dict[str, str]]:
+    """The publication check, phrased as a correction the writer can act on."""
+    try:
+        require_scoring_claims(text, facts, outlook)
+    except ValueError as exc:
+        reason = str(exc).removesuffix("; refusing publication")
+        return [{"quote": "Whole article", "evidence": reason + ". Remove or correct every such claim."}]
+    return []
+
+
 class RecapWriter:
     """Generates recap prose from a facts packet using Claude."""
 
@@ -490,6 +528,7 @@ class RecapWriter:
             + (STARTER_GUIDANCE if self._grounding_version in _V4_UP else "")
             + (EDITORIAL_GUIDANCE if self._grounding_version in _V5_UP else '')
             + (COUNTING_GUIDANCE if self._grounding_version in _V6_UP else '')
+            + (COMPARISON_GUIDANCE if self._grounding_version in _V7_UP else '')
             if grounded_review else None
         )
 
@@ -649,6 +688,12 @@ class RecapWriter:
                 from sleeper_dynasty.llm.recap_editorial_claims import claim_findings
                 deterministic = (claim_findings(text, facts, outlook)
                     if self._grounding_version in _V5_UP else [])
+                if self._grounding_version in _V7_UP:
+                    # The same check that guards publication. As a finding it is
+                    # corrected; found only at the end it threw the recap away.
+                    deterministic = deterministic or scoring_findings(text, facts, outlook)
+                    if deterministic:
+                        logger.warning("Analyst publication check found week %s: %s", facts.week, deterministic)
                 if verdict.get("approved") is True and not violations:
                     return deterministic
                 if verdict.get("approved") is False and violations:
@@ -691,6 +736,7 @@ class RecapWriter:
             raise ValueError("Saved recap repair removed the complete draft; refusing publication")
         require_matchup_coverage(text, facts, outlook)
         if self._review(text, facts, outlook, lore):
+            require_scoring_claims(text, facts, outlook)  # Name the exact claim when it is one of ours.
             raise ValueError("Saved recap repair did not receive factual approval; refusing publication")
         require_scoring_claims(text, facts, outlook)
         return text
@@ -731,10 +777,14 @@ class RecapWriter:
                 logger.info(
                     "Correcting Analyst week %s using factual feedback", facts.week
                 )
-                messages = [*original_messages, _passage_repair_message(text, violations)]
+                repair = _passage_repair_message(text, violations)
+                if self._grounding_prompt and self._grounding_version in _V7_UP:
+                    repair["content"] = CORRECTION_GUIDANCE + repair["content"]
+                messages = [*original_messages, repair]
                 if self._legacy_repair:
                     messages = [*original_messages, {"role": "assistant", "content": text},
                                 {"role": "user", "content": LEGACY_REPAIR_INSTRUCTIONS + json.dumps(violations)}]
+        require_scoring_claims(text, facts, outlook)  # Name the exact claim when it is one of ours.
         raise ValueError(
             f"Analyst factual review did not approve after {'one correction' if self._max_repairs == 1 else str(self._max_repairs) + ' corrections'}; "
             "refusing publication"

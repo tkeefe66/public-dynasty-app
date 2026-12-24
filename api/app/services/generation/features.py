@@ -128,7 +128,7 @@ async def generate(job, gateway):
         if job.feature == "recap_video":
             from sleeper_dynasty.llm.recap_video_writer import RecapVideoWriter
             script = RecapVideoWriter(**kwargs, review_model=policy["review_model"],
-                max_calls=job.max_calls).write(saved["claims"], saved["published_article"],
+                max_calls=job.max_calls, evidence_version=saved.get("script_evidence_version", 1)).write(saved["claims"], saved["published_article"],
                                              recent_premises=saved["recent_premises"])
             return {"script": script, "claims": saved["claims"], "episode_id": saved["episode_id"],
                 "article_digest": saved["published_article"]["digest"],

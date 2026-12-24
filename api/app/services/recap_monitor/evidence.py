@@ -26,12 +26,17 @@ def workflow_evidence(job, episode, now):
                         recoverable=False, progress=digest(progress))
         gate = max(episode.eligible_at,
             episode.stable_since + 3600 if episode.hold == 'facts_unstable' else 0)
-        if episode.hold and episode.hold not in ('facts_unstable', 'release_not_due'):
+        dependency = episode.hold.startswith('recap_dependency') if episode.hold else False
+        if episode.hold and not dependency and episode.eligible_at > now:
+            # Scores and brackets settle between Monday night and the release.
+            # Nothing is late yet, so nothing needs the owner.
+            result.update(status='waiting', reason=episode.hold, gate=gate, recoverable=False)
+        elif episode.hold and episode.hold not in ('facts_unstable', 'release_not_due'):
             action = ('Inspect changed earlier-week evidence before recovering this recap; no replacement writing is authorized'
-                      if episode.hold.startswith('recap_dependency') else
+                      if dependency else
                       'Inspect this recap’s readiness hold in Admin; no replacement writing is authorized')
             result.update(status='help', reason=episode.hold, episode_id=episode.episode_id,
-                          action=action, recoverable=False)
+                          action=action, recoverable=False, confirm=not dependency)
         elif gate > now:
             result.update(status='waiting', reason=episode.hold or 'release_not_due',
                           gate=gate, recoverable=False)

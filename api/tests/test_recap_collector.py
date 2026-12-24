@@ -521,7 +521,8 @@ async def test_reconciliation_cadence_never_suppresses_period_discovery(maker, t
     async with maker() as db:
         rows = list((await db.scalars(select(RecapEpisode))).all())
         if transition == 'explicit_refresh':
-            assert rows[0].latest_observation_id != before
+            # The refresh ran now. It found the same week, so it stored nothing new.
+            assert (rows[0].observed_at, rows[0].latest_observation_id) == (check, before)
         else:
             expected = (2027, '4') if transition == 'new_season' else (2026, '5')
             assert expected in {(r.season, r.period_id) for r in rows}
@@ -589,12 +590,8 @@ async def test_unreachable_scoreboard_keeps_a_ready_recap_ready_with_the_same_fa
         rows = list((await db.scalars(select(RecapObservation).order_by(RecapObservation.observed_at))).all())
         latest = json.loads(rows[-1].snapshot_json)
         assert len(rows) == count + 1
-        if stale_kickoff:
-            # The edited record no longer matches, so the facts settle again;
-            # what matters is that collection succeeded with no conflict.
-            assert (after.hold, after.facts_digest) == ("facts_unstable", facts)
-        else:
-            assert (after.lifecycle, after.hold, after.facts_digest) == ("ready", "", facts)
+        # A finished game's kickoff is not a fact about the recap either way.
+        assert (after.lifecycle, after.hold, after.facts_digest) == ("ready", "", facts)
         assert latest["source_errors"] == [] and latest["inventory_verified"] is True
         assert latest["sources"]["scoreboard:4"]["fallback"] == "nflverse_results"
         assert latest["observed_games"][0]["status"] == "STATUS_FINAL_OVERTIME"

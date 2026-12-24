@@ -226,7 +226,7 @@ def _resolve_one_asset(
     slot_map = user_to_slot_by_season.get(asset.season, {})
     slot = slot_map.get(asset.original_owner_user_id)
     if slot is None:
-        log.warning(
+        log.debug(
             "No draft slot for user=%s in season=%d; leaving pick unresolved",
             asset.original_owner_user_id, asset.season,
         )

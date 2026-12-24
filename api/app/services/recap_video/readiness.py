@@ -12,6 +12,8 @@ from app.services.generation.recap_models import RecapEpisode, RecapObservation
 from app.services.generation.store import Held, digest, dump, lock_control, resolve_policy
 from app.services.recap_video.contracts import EpisodeKey, ReadinessDecision
 
+from sleeper_dynasty.engine.lineup import BENCH_SLOTS
+
 log = logging.getLogger(__name__)
 FACT_FIELDS = ("season", "week", "period_id", "nfl_weeks", "round", "phase", "round_type",
     "expected_games", "observed_games", "schedule_revision", "participants", "pairings", "scores",
@@ -42,8 +44,54 @@ def competitive_facts(snapshot: dict) -> dict:
     return facts
 
 
+# League settings that decide who played whom and what the result was. Every
+# other setting can be edited mid-season without touching a finished week.
+RESULT_RULES = ("playoff_week_start", "playoff_round_type", "playoff_type", "playoff_teams",
+    "num_playoff_teams", "league_average_match", "recap_provider", "end_week")
+
+
+def change_view(snapshot: dict, *, bench=False) -> dict:
+    """The part of a finished period that can make its recap wrong.
+
+    competitive_facts is what a writer is given; this is what is compared. A
+    manager renaming a team, an added bench slot, a corrected bench score or a
+    later playoff round filling in changes the first and not the second. Each of
+    those used to withdraw a correct recap and every later week with it.
+    """
+    round_no = snapshot.get("round")
+    participants = snapshot.get("participants") or []
+    elsewhere = {p.get("roster_id") for p in participants if p.get("status") == "other_schedule"}
+    scores = {}
+    for week, rows in (snapshot.get("scores") or {}).items():
+        scores[week] = []
+        for row in rows or []:
+            starters, points = row.get("starters") or [], row.get("players_points") or {}
+            kept = {k: row.get(k) for k in ("roster_id", "matchup_id", "starters", "points", "custom_points", "recap_status")}
+            kept["starter_points"] = [points.get(pid) for pid in starters]
+            if bench:
+                kept["players_points"] = points
+            scores[week].append(kept)
+    bracket = snapshot.get("bracket") or {}
+    view = {"ok": bracket.get("ok")}
+    if snapshot.get("phase") != "regular":
+        for name in ("winners", "losers"):
+            view[name] = [{k: e.get(k) for k in ("r", "m", "t1", "t2", "w", "l", "p")}
+                for e in bracket.get(name) or []
+                if (round_no is None or type(e.get("r")) is int and e["r"] <= round_no)
+                and not any(isinstance(e.get(t), int) and e[t] in elsewhere for t in ("t1", "t2"))]
+    positions = snapshot.get("roster_positions")
+    return {**{k: snapshot.get(k) for k in ("season", "week", "period_id", "nfl_weeks", "round", "phase",
+            "round_type", "expected_games", "pairings", "dispositions")},
+        "observed_games": [{k: g.get(k) for k in ("event_id", "home", "away", "completed")} for g in snapshot.get("observed_games") or []],
+        "participants": [{k: p.get(k) for k in ("roster_id", "owner_id", "status")} for p in participants],
+        "scores": scores, "bracket": view,
+        "rules": {k: v for k, v in (snapshot.get("rules") or {}).items() if k in RESULT_RULES},
+        "roster_positions": [p for p in positions if not isinstance(p, str) or p not in BENCH_SLOTS] if isinstance(positions, list) else positions,
+        "scoring_settings": {k: v for k, v in (snapshot.get("scoring_settings") or {}).items() if v}}
+
+
 def competitive_digest(snapshot: dict) -> str:
-    return digest(competitive_facts(snapshot))
+    return digest(change_view(snapshot))
 
 
 async def previous_competitive_digest(db, episode) -> str:
@@ -54,7 +102,8 @@ async def previous_competitive_digest(db, episode) -> str:
     """
     observations = (await db.scalars(select(RecapObservation).where(
         RecapObservation.episode_id == episode.episode_id,
-        RecapObservation.facts_digest == episode.facts_digest))).all()
+        RecapObservation.facts_digest == episode.facts_digest).order_by(
+        RecapObservation.observed_at).limit(3))).all()
     for old in observations:
         source = json.loads(old.snapshot_json)
         if digest(source) != old.snapshot_digest:
@@ -62,7 +111,7 @@ async def previous_competitive_digest(db, episode) -> str:
         semantic = competitive_digest(source)
         legacy_semantic = digest({**competitive_facts(source),
                                   'schedule_revision': source.get('schedule_revision')})
-        if episode.facts_digest in (semantic, legacy_semantic,
+        if episode.facts_digest in (semantic, digest(competitive_facts(source)), legacy_semantic,
                                     digest({k: source.get(k) for k in FACT_FIELDS})):
             return semantic
     return episode.facts_digest
@@ -99,7 +148,7 @@ def evaluate_readiness(snapshot: dict, previous: dict | None, now: int) -> Readi
     covered = [rid for p in pairings for rid in p.get("rosters", [])]
     playing = {p.get("roster_id") for p in participants if p.get("status") in ("regular", "title", "placement", "consolation")}
     if (not ids or len(ids) != len(set(ids)) or any(not p.get("owner_id") for p in participants)
-            or any(p.get("status") not in ("regular", "title", "placement", "consolation", "bye", "season_finished", "not_scheduled") for p in participants)
+            or any(p.get("status") not in ("regular", "title", "placement", "consolation", "bye", "season_finished", "not_scheduled", "other_schedule") for p in participants)
             or len(covered) != len(set(covered)) or set(covered) != playing
             or any(len(p.get("rosters", [])) != 2 for p in pairings)
             or not snapshot.get("scores") or not snapshot.get("starters")):
@@ -180,8 +229,27 @@ async def _admission_reason(db, key, snapshot, *, explicit_manual=False):
     return ""
 
 
+# What a repeat of the same collection may change without telling anyone
+# anything new. Live rosters and settings are compared through competitive_facts.
+_VOLATILE = ("observed_at", "provider_timestamps", "sources", "source_pointers", "participants", "rules")
+
+
+def _same_observation(old: dict, new: dict) -> bool:
+    def view(snapshot):
+        return {**{k: v for k, v in snapshot.items() if k not in _VOLATILE},
+            "facts": competitive_facts(snapshot),
+            "sources": {name: [s.get("ok"), s.get("error"), s.get("fallback")] for name, s in
+                        (snapshot.get("sources") or {}).items() if isinstance(s, dict)}}
+    return digest(view(old)) == digest(view(new))
+
+
 async def observe_period(db, key: EpisodeKey, snapshot: dict, now: int) -> str:
-    """Caller owns transaction. Every observation is append-only, even failures."""
+    """Caller owns transaction. Observations are append-only, even failures.
+
+    A collection that found exactly what the last one found moves the episode's
+    clock and keeps that observation, instead of storing the same week again
+    every fifteen minutes.
+    """
     await lock_control(db)
     if snapshot.get("season") != key.season or snapshot.get("period_id") != key.period_id:
         raise ValueError("Episode snapshot identity mismatch")
@@ -200,10 +268,12 @@ async def observe_period(db, key: EpisodeKey, snapshot: dict, now: int) -> str:
     await withdraw_changed(db, row, snapshot)
     if now < row.observed_at:
         raise ValueError("Observation clock moved backwards")
-    previous = None
-    if row.latest_observation_id and row.stable_since:
+    previous, old = None, None
+    if row.latest_observation_id:
         old = await db.get(RecapObservation, row.latest_observation_id)
-        previous = {**json.loads(old.snapshot_json), "observed_at": row.stable_since}
+    old_snapshot = json.loads(old.snapshot_json) if old else {}
+    if old and row.stable_since:
+        previous = {**old_snapshot, "observed_at": row.stable_since}
     saved = {**snapshot, "observed_at": now}
     previous_lifecycle, previous_hold = row.lifecycle, row.hold
     previous_facts = await previous_competitive_digest(db, row)
@@ -221,7 +291,10 @@ async def observe_period(db, key: EpisodeKey, snapshot: dict, now: int) -> str:
     if previous_lifecycle in progressed and previous_facts == decision.facts_digest and decision.ready and not admission:
         row.lifecycle, row.hold = previous_lifecycle, previous_hold
     if valid and previous_hold in ('recap_facts_changed','recap_dependency_changed','recap_dependency_inventory_changed'):
-        row.lifecycle, row.hold = 'correction', previous_hold
+        from app.services.recap_video.corrections import remaining_correction
+        previous_hold = await remaining_correction(db, row, snapshot, previous_hold)
+        if previous_hold:
+            row.lifecycle, row.hold = 'correction', previous_hold
     if valid and previous_facts and previous_facts != decision.facts_digest:
         # Invalidate selection immediately; retained receipts still settle money.
         from app.services.generation.recap_models import RecapStage, RecapProviderAttempt
@@ -238,15 +311,19 @@ async def observe_period(db, key: EpisodeKey, snapshot: dict, now: int) -> str:
     # the old binding when its immutable evidence proves the same period facts.
     bound_facts = row.facts_digest if not valid or (row.facts_digest and previous_facts == decision.facts_digest) else decision.facts_digest
     row.eligible_at, row.observed_at, row.facts_digest = decision.eligible_at, now, bound_facts
-    row.source_digest = digest(saved)
     from app.services.recap_video.periods import next_reconciliation
     row.next_observation_at = next_reconciliation(row.eligible_at, now)
-    observation = RecapObservation(episode_id=ident, observed_at=now, snapshot_json=dump(saved),
-        snapshot_digest=row.source_digest, facts_digest=decision.facts_digest,
-        provider_timestamps_json=dump(saved.get("provider_timestamps", {})),
-        source_pointers_json=dump(saved.get("source_pointers", {})), decision=row.hold or "ready")
-    db.add(observation)
-    await db.flush()
+    if (old and row.source_digest == old.snapshot_digest and old.facts_digest == decision.facts_digest
+            and old.decision == (row.hold or "ready") and _same_observation(old_snapshot, saved)):
+        observation = old
+    else:
+        row.source_digest = digest(saved)
+        observation = RecapObservation(episode_id=ident, observed_at=now, snapshot_json=dump(saved),
+            snapshot_digest=row.source_digest, facts_digest=decision.facts_digest,
+            provider_timestamps_json=dump(saved.get("provider_timestamps", {})),
+            source_pointers_json=dump(saved.get("source_pointers", {})), decision=row.hold or "ready")
+        db.add(observation)
+        await db.flush()
     row.latest_observation_id = observation.id
     from app.services.recap_video.automatic_correction import collect_correction
     await collect_correction(db, row)

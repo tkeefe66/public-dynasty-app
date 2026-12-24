@@ -178,6 +178,12 @@ async def update_bet(
             detail="only open bets can be edited — revert to open first",
         )
 
+    # An explicit null passes the optional-field model but every one of these
+    # columns is required, so it would fail in the database as a 500.
+    empty = next((k for k, v in field_edits.items() if v is None), None)
+    if empty:
+        raise HTTPException(status_code=422, detail=f"{empty} is required")
+
     try:
         for key, value in field_edits.items():
             setattr(bet, key, value)

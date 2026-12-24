@@ -568,13 +568,16 @@ def _headline_trades(
 
 
 def _bracket_watch(
-    entry: ChainCacheEntry, phase: str, rows: list[StandingRow]
+    entry: ChainCacheEntry, phase: str, rows: list[StandingRow],
+    year: Year | None = None,
 ) -> "BracketWatch | None":
     """Live title-path state for the postseason lead.
 
     The bracket half comes off the persisted blob; the playoff-points leader
     is read from the standings rows already built for this response, so the
-    lead can never disagree with the table underneath it.
+    lead can never disagree with the table underneath it. When the reader has
+    chosen another year, those rows describe other playoffs, so the leader is
+    totalled for the bracket's own season instead.
     """
     raw = getattr(entry, "bracket_watch", None) or {}
     if phase != "post" or not isinstance(raw, dict) or not raw:
@@ -583,22 +586,27 @@ def _bracket_watch(
     if not alive_ids:
         return None
 
-    leader = max(
-        (r for r in rows if (r.production_playoff or 0) > 0),
-        key=lambda r: r.production_playoff,
-        default=None,
-    )
+    season = int(raw.get("season") or 0)
+    if year is None or year == season:
+        points = {r.user_id: r.production_playoff for r in rows}
+    else:
+        points = {uid: row["production_playoff"] for uid, row in _aggregate_owner_rows(
+            entry, _filter_trades_by_year(entry, season)).items()}
+    leader = max((uid for uid, pts in points.items() if (pts or 0) > 0),
+                 key=points.get, default=None)
     top_uid = raw.get("top_seed_user_id")
     try:
         return BracketWatch(
-            season=int(raw.get("season") or 0),
+            season=season,
+            champion_decided=_championship_decided(
+                (entry.season_records or {}).get(str(season)) or {}),
             entered=int(raw.get("entered") or 0),
             alive_count=int(raw.get("alive_count") or len(alive_ids)),
             alive=[owner_ref(entry, uid) for uid in alive_ids],
             top_seed_owner=owner_ref(entry, str(top_uid)) if top_uid else None,
             top_seed=raw.get("top_seed"),
-            playoff_points_leader=owner_ref(entry, leader.user_id) if leader else None,
-            playoff_points=round(leader.production_playoff, 1) if leader else None,
+            playoff_points_leader=owner_ref(entry, leader) if leader else None,
+            playoff_points=round(points[leader], 1) if leader else None,
         )
     except Exception:
         log.exception("bracket watch skipped for league %s", entry.league_id)
@@ -907,7 +915,7 @@ def build_dashboard(
     # cache (or any non-regular phase) has {} and the lead keeps its skeleton.
     week_recap = _week_recap(entry, phase)
     draft_review = _draft_review(entry, phase)
-    bracket_watch = _bracket_watch(entry, phase, standings)
+    bracket_watch = _bracket_watch(entry, phase, standings, year)
 
     league = LeagueSummary(
         league_id=entry.league_id,

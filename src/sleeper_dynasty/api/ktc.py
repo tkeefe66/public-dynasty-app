@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import time
 from html.parser import HTMLParser
 from typing import Any
 
@@ -33,10 +34,19 @@ _KTC_URL = (
     "?page=0&filters=QB|WR|RB|TE|RDP&format={fmt}"
 )
 
-# Regex to pluck the embedded JS array. Non-greedy match between the
-# assignment and the trailing semicolon on its own line. We use re.DOTALL
-# because the array spans many lines.
-_PLAYERS_ARRAY_RE = re.compile(r"var\s+playersArray\s*=\s*(\[.*?\])\s*;", re.DOTALL)
+# Start of any embedded value assigned to a page variable. The value itself is
+# read by the JSON decoder, which knows where it ends.
+_ASSIGNED_RE = re.compile(r"((?:var|let|const|window\.)\s*([A-Za-z_$][\w$]*)\s*=\s*)(?=[\[{])")
+
+# The rankings feed is a top-500 board plus draft picks. Far fewer means the
+# page changed, not that the market shrank. A handful of prices is worse than
+# none: everyone else would be filled from another source on another scale.
+MIN_BOARD_PLAYERS = 150
+
+# After an unreadable board, wait before asking again. Every league refresh
+# asks, and the page does not get fixed within the hour.
+_FAILURE_BACKOFF = 3600
+_retry_at = 0.0
 
 # Format identifiers KTC uses in their URL.
 _FORMAT_SUPERFLEX = 2
@@ -47,12 +57,17 @@ async def fetch_ktc_values() -> dict[str, KTCValue]:
     """Fetch current KTC dynasty values for both Superflex and 1QB formats.
 
     Returns:
-        Dict keyed by ``normalize_player_name(player.name)``. Empty on
-        network or parse failure — same graceful-degradation contract as
-        the FantasyPros fetcher.
+        Dict keyed by ``normalize_player_name(player.name)``. Empty on a
+        network failure, a parse failure, or a board too short to be real;
+        never a partial board. The caller chooses the fallback.
     """
+    global _retry_at
+    if time.monotonic() < _retry_at:
+        log.info("KTC board was unreadable less than an hour ago; not asking again yet")
+        return {}
     log.info("Fetching KTC dynasty values")
     merged: dict[str, KTCValue] = {}
+    problems: list[str] = []
 
     async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
         for fmt in (_FORMAT_SUPERFLEX, _FORMAT_ONE_QB):
@@ -65,21 +80,27 @@ async def fetch_ktc_values() -> dict[str, KTCValue]:
                     },
                 )
             except httpx.HTTPError as e:
-                log.warning("KTC fetch failed (format=%d): %s", fmt, e)
+                problems.append(f"format={fmt} {type(e).__name__}")
                 continue
 
-            if resp.status_code != 200:
-                log.warning("KTC returned %d (format=%d)", resp.status_code, fmt)
-                continue
-
-            parsed = parse_ktc_html(resp.text)
-            if not parsed:
-                log.warning(
-                    "KTC format=%d parsed 0 players — embedded array "
-                    "missing or layout changed",
-                    fmt,
+            parsed = parse_ktc_html(resp.text) if resp.status_code == 200 else {}
+            if len(parsed) < MIN_BOARD_PLAYERS:
+                problems.append(
+                    f"format={fmt} status={resp.status_code} players={len(parsed)} "
+                    + describe_page(resp.text)
                 )
             _merge_ktc(merged, parsed)
+
+        if len(merged) < MIN_BOARD_PLAYERS:
+            _retry_at = time.monotonic() + _FAILURE_BACKOFF
+            # One line with the page's structure, so the parser can be fixed
+            # from the log. Both formats share a layout; the first is enough.
+            log.warning(
+                "KTC board unreadable: %d players, at least %d expected; no KTC "
+                "price is used from this fetch. %s",
+                len(merged), MIN_BOARD_PLAYERS, problems[0] if problems else "",
+            )
+            return {}
 
         # Reviewed profile identities extend the provider's top-500 feed.
         # Configuration contains identities, never manually supplied prices.
@@ -151,54 +172,115 @@ def parse_ktc_profile(html: str, expected: dict[str, str]) -> KTCValue | None:
         return None
 
 
-class _PlayersPayload(HTMLParser):
-    """Read the provider's inert JSON without executing page JavaScript."""
+class _Scripts(HTMLParser):
+    """Collect script bodies and the title without executing page JavaScript."""
 
     def __init__(self):
         super().__init__()
-        self.capture = False
-        self.chunks: list[str] = []
+        self.scripts: list[tuple[dict, str]] = []
+        self.title = ""
+        self._tag = ""
 
     def handle_starttag(self, tag, attrs):
+        self._tag = tag
         if tag == "script":
-            attributes = dict(attrs)
-            self.capture = (
-                attributes.get("id") == "ktc-players"
-                and attributes.get("type") == "application/json"
-            )
+            self.scripts.append((dict(attrs), ""))
 
     def handle_endtag(self, tag):
-        if tag == "script":
-            self.capture = False
+        self._tag = ""
 
     def handle_data(self, data):
-        if self.capture:
-            self.chunks.append(data)
+        if self._tag == "script":
+            attrs, text = self.scripts[-1]
+            self.scripts[-1] = (attrs, text + data)
+        elif self._tag == "title":
+            self.title += data
+
+
+def _is_json(attrs: dict) -> bool:
+    return "json" in (attrs.get("type") or "")
+
+
+def _player_lists(node):
+    """Every list of player-shaped rows inside a decoded JSON value."""
+    if isinstance(node, list):
+        if any(isinstance(row, dict) and "playerName" in row for row in node):
+            yield node
+            return
+        children = node
+    elif isinstance(node, dict):
+        children = node.values()
+    else:
+        return
+    for child in children:
+        yield from _player_lists(child)
+
+
+def _find_players(html: str) -> list:
+    """The longest player list embedded in the page, whatever holds it.
+
+    The provider has moved it before: from ``var playersArray`` to a
+    ``ktc-players`` JSON script. The rows kept their shape both times, so the
+    rows identify the list and the container's name does not matter.
+    """
+    page = _Scripts()
+    page.feed(html)
+    found: list = []
+    decoder = json.JSONDecoder()
+    for attrs, text in page.scripts:
+        if "playerName" not in text:
+            continue
+        starts = [0] if _is_json(attrs) else [m.end(1) for m in _ASSIGNED_RE.finditer(text)]
+        for start in starts:
+            try:
+                node, _ = decoder.raw_decode(text[start:].lstrip())
+            except ValueError:
+                continue
+            found = max([found, *_player_lists(node)], key=len)
+    return found
+
+
+def describe_page(html: str) -> str:
+    """Structure only, for repairing the parser: names, types and sizes."""
+    page = _Scripts()
+    page.feed(html)
+    parts = []
+    for attrs, text in page.scripts:
+        if _is_json(attrs):
+            try:
+                shape = _shape(json.loads(text))
+            except ValueError:
+                shape = "invalid json"
+            parts.append(f"script#{attrs.get('id')}({len(text)}): {shape}")
+        elif attrs.get("src"):
+            continue
+        else:
+            for m in _ASSIGNED_RE.finditer(text):
+                try:
+                    shape = _shape(json.JSONDecoder().raw_decode(text[m.end(1):].lstrip())[0])
+                except ValueError:
+                    shape = "not json"
+                parts.append(f"{m.group(2)}: {shape}")
+    return (f"length={len(html)} title={page.title.strip()[:80]!r} "
+            f"embedded=[{'; '.join(parts)[:900]}]")
+
+
+def _shape(node) -> str:
+    if isinstance(node, list):
+        first = node[0] if node else None
+        return f"list({len(node)})" + (f" of {_shape(first)}" if first is not None else "")
+    if isinstance(node, dict):
+        return "{" + ",".join(list(node)[:15]) + "}"
+    return type(node).__name__
 
 
 def parse_ktc_html(html: str) -> dict[str, KTCValue]:
     """Extract current/legacy rankings JSON and convert to a KTCValue dict.
 
-    Returns dict keyed by normalized name. Empty if the JS array isn't
-    present or fails to parse.
+    Returns dict keyed by normalized name. Empty if no player list is
+    present or it fails to parse; ``fetch_ktc_values`` reports why.
     """
-    parser = _PlayersPayload()
-    parser.feed(html)
-    m = _PLAYERS_ARRAY_RE.search(html) if not parser.chunks else None
-    payload = "".join(parser.chunks) if parser.chunks else m.group(1) if m else None
-    if payload is None:
-        log.warning("KTC: rankings JSON missing; verify provider page layout")
-        return {}
-
-    try:
-        raw_players = json.loads(payload)
-    except json.JSONDecodeError as e:
-        log.warning("KTC: failed to parse playersArray JSON: %s", e)
-        return {}
-
-    if not isinstance(raw_players, list):
-        log.warning("KTC: rankings payload is not a player list")
-        return {}
+    raw_players = _find_players(html)
     out: dict[str, KTCValue] = {}
     for p in raw_players:
         if not isinstance(p, dict):

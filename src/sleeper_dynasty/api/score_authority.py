@@ -179,7 +179,7 @@ class ScoreAuthority:
             raise
 
     async def _get(self, http, path):
-        log.info("Fetching free score authority source=%s", path)
+        log.debug("Fetching free score authority source=%s", path)
         response = await http.get(path)
         response.raise_for_status()
         return json.loads(response.text, parse_float=str)

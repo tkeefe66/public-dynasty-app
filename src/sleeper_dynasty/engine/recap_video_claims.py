@@ -168,7 +168,7 @@ def compile_claims(snapshot: dict) -> dict:
     for p in participants:
         if p["roster_id"] in paired:
             continue
-        if p.get("status") not in ("bye", "season_finished", "not_scheduled"):
+        if p.get("status") not in ("bye", "season_finished", "not_scheduled", "other_schedule"):
             raise ValueError("Unpaired owner lacks supported status")
         claims.append({"id": "status:" + p["owner_id"], "kind": "owner_status", "scope": snapshot["period_id"],
             "owner_ids": [p["owner_id"]], "matchup_ids": [], "status": p["status"], "values": {},
@@ -219,6 +219,12 @@ def validate_script(script: dict, claims: dict, published_article: dict, *, numb
             errors.append("owner_claim_mismatch:" + sid)
         owners.extend(set(segment["owner_ids"]) & covered_owners)
         matchups.extend(set(segment["matchup_ids"]) & covered_matchups)
+        from sleeper_dynasty.engine.recap_review_findings import swapped_scores
+        for detail in swapped_scores(segment, claims):
+            errors.append("score_owner_swap:" + sid)
+            if number_issues is not None:
+                number_issues.append({"code": "score_owner_swap:" + sid, "segment_id": sid,
+                    "quote": segment["text"][:300], "evidence": detail})
         numbers = segment.get("spoken_numbers")
         if not isinstance(numbers, list):
             errors.append("spoken_number_schema")

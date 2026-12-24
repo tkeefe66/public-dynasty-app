@@ -8,6 +8,7 @@ and omit bye/weather beats rather than failing the recap.
 from __future__ import annotations
 
 import logging
+import time
 
 import httpx
 
@@ -24,6 +25,36 @@ ESPN_HEADERS = {
     "Accept": "application/json",
 }
 
+# ESPN refuses the whole server, not one request, and stayed that way for weeks
+# from 2026-12-02 while the app sent about a thousand calls a day. After a
+# refusal the process asks once an hour; everything in between fails at once.
+ESPN_BACKOFF = 3600
+_espn = {"retry_at": 0.0}
+
+
+class EspnPaused(httpx.HTTPError):
+    """ESPN refused this server recently. A transport failure, so every caller
+    that already falls back when ESPN is unreachable does so here too."""
+
+
+def espn_paused() -> bool:
+    return time.monotonic() < _espn["retry_at"]
+
+
+async def espn_get(client: httpx.AsyncClient, params: dict) -> httpx.Response:
+    if espn_paused():
+        raise EspnPaused("ESPN refused this server less than an hour ago")
+    response = await client.get(_SCOREBOARD, params=params, headers=ESPN_HEADERS)
+    if response.status_code in (401, 403, 429):
+        _espn["retry_at"] = time.monotonic() + ESPN_BACKOFF
+        logger.warning("ESPN refused this server (HTTP %s); next attempt in %d minutes, "
+                       "using stored schedules and nflverse results until then",
+                       response.status_code, ESPN_BACKOFF // 60)
+    response.raise_for_status()
+    _espn["retry_at"] = 0.0
+    return response
+
+
 # All 32 NFL team abbreviations (ESPN style).
 NFL_TEAMS = {
     "ARI", "ATL", "BAL", "BUF", "CAR", "CHI", "CIN", "CLE", "DAL", "DEN",
@@ -39,9 +70,7 @@ async def fetch_week_schedule(season: int, week: int) -> list[dict]:
     """
     params = {"seasontype": 2, "week": week, "dates": season}
     async with httpx.AsyncClient(timeout=30.0, headers=ESPN_HEADERS) as client:
-        resp = await client.get(_SCOREBOARD, params=params)
-        resp.raise_for_status()
-        data = resp.json()
+        data = (await espn_get(client, params)).json()
 
     return parse_scoreboard(data)
 
@@ -83,9 +112,7 @@ async def fetch_week_evidence(season: int, week: int) -> dict:
     """Strict evidence path. Errors remain visible, never masquerade as an empty week."""
     params = {"seasontype": 2, "week": week, "dates": season}
     async with httpx.AsyncClient(timeout=30.0, headers=ESPN_HEADERS) as client:
-        logger.info("Fetching NFL completion evidence season=%s week=%s", season, week)
-        response = await client.get(_SCOREBOARD, params=params)
-        response.raise_for_status()
+        response = await espn_get(client, params)
         data = response.json()
         return {"games": parse_scoreboard(data, strict=True), "raw": response.text,
                 "source": str(response.url), "provider_timestamp": response.headers.get("date", "")}

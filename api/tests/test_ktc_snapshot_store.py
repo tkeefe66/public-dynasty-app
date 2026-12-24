@@ -58,3 +58,33 @@ def test_corrupt_file_ignored(tmp_path):
     store.capture(_vals(), date(2026, 5, 31))
     (tmp_path / "snapshots" / "ktc_2026-05-31.json").write_text("{ not json")
     assert store.match(date(2026, 5, 31), cutoff=date(2026, 5, 1)) == (None, None, False)
+
+
+def _board(qb=8000, n=300):
+    out = _vals(qb)
+    for i in range(n):
+        out[f"player {i}"] = KTCValue(name=f"Player {i}", normalized_name=f"player {i}",
+                                      position="WR", superflex_value=5000 - i, one_qb_value=4000 - i)
+    return out
+
+
+def test_stub_snapshots_from_failed_fetches_are_absent_and_repairable(tmp_path):
+    # Written daily while the price page was unreadable: two prices each. A trade
+    # dated in that window must be priced from the last real board.
+    store = KtcSnapshotStore(cache_dir=tmp_path)
+    store.capture(_board(), date(2026, 12, 1))
+    store._path(date(2026, 12, 20)).write_text(
+        __import__("json").dumps([v.to_dict() for v in _vals(qb=1).values()]))
+    assert store.list_dates() == [date(2026, 12, 1)]
+    snap, d, _ = store.match(date(2026, 12, 21), cutoff=date(2026, 5, 1))
+    assert d == date(2026, 12, 1) and snap["josh allen"].superflex_value == 8000
+    assert store.value_extremes()["josh allen"] == (8000.0, 8000.0)
+    assert store.capture(_board(qb=8100), date(2026, 12, 20)) is True  # stub replaced
+    assert store.list_dates()[-1] == date(2026, 12, 20)
+
+
+def test_latest_refuses_an_old_board(tmp_path):
+    store = KtcSnapshotStore(cache_dir=tmp_path)
+    store.capture(_board(), date(2026, 12, 1))
+    assert store.latest(date(2026, 12, 10), 14)[1] == date(2026, 12, 1)
+    assert store.latest(date(2026, 12, 30), 14) is None

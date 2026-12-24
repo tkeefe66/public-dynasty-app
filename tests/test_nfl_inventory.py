@@ -167,3 +167,72 @@ def test_reachable_scoreboard_is_used_and_its_own_errors_are_not_masked(monkeypa
     assert asyncio.run(nfl_inventory.week_evidence(answers, 2026, 4, {"games": INVENTORY})) == {"games": ["primary"]}
     with pytest.raises(ValueError):
         asyncio.run(nfl_inventory.week_evidence(malformed, 2026, 4, {"games": INVENTORY}))
+
+
+def _network(monkeypatch, espn_status):
+    """Count real requests per host; ESPN answers with ``espn_status``."""
+    from sleeper_dynasty.api import nfl_inventory, nfl_schedule
+
+    calls = []
+    raw, second = season_sources()
+    half = json.loads(second)["events"]
+
+    def handler(request):
+        calls.append(request.url.host)
+        if "espn" not in request.url.host:
+            return httpx.Response(200, content=raw)
+        if espn_status[0] != 200:
+            return httpx.Response(espn_status[0])
+        return httpx.Response(200, json={"events": half if request.url.params["dates"] == "2026" else []})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient",
+                        lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setitem(nfl_schedule._espn, "retry_at", 0.0)
+    monkeypatch.setattr(nfl_inventory, "_results", {"at": 0.0, "body": b"", "stamp": ""})
+    return nfl_inventory, nfl_schedule, calls
+
+
+def test_espn_refusal_is_asked_once_and_reported_once(monkeypatch, caplog):
+    """Production sent ESPN about 1,000 calls a day for three weeks of 403s."""
+    status = [403]
+    inventory, schedule, calls = _network(monkeypatch, status)
+
+    async def refreshes():
+        for _ in range(5):
+            with pytest.raises(httpx.HTTPError):  # the type every fallback catches
+                await inventory.fetch_inventory(2026)
+            with pytest.raises(httpx.HTTPError):
+                await inventory.week_evidence(schedule.fetch_week_evidence, 2026, 4, None)
+    with caplog.at_level("INFO"):
+        asyncio.run(refreshes())
+    assert sum("espn" in host for host in calls) == 1
+    assert sum("espn" not in host for host in calls) == 1
+    assert len([r for r in caplog.records if r.levelname == "WARNING"]) == 1
+
+    # The hourly probe finds it back, and normal qualification resumes.
+    status[0] = 200
+    schedule._espn["retry_at"] = 0.0
+    assert len(asyncio.run(inventory.fetch_inventory(2026))["games"]) == 272
+    assert not schedule.espn_paused()
+
+
+def test_games_file_is_shared_between_refreshes(monkeypatch):
+    inventory, _, calls = _network(monkeypatch, [200])
+
+    async def twice():
+        await inventory.fetch_inventory(2026)
+        await inventory.fetch_inventory(2026)
+    asyncio.run(twice())
+    assert sum("espn" not in host for host in calls) == 1
+
+
+def test_a_reachable_espn_that_disagrees_still_never_falls_back(monkeypatch):
+    from sleeper_dynasty.api.nfl_inventory import InventoryUnqualified
+    inventory, schedule, _ = _network(monkeypatch, [200])
+    raw, second = season_sources()
+    monkeypatch.setattr(inventory, "_results", {
+        "at": __import__("time").monotonic(), "body": raw.replace(b"synthetic-1-0", b"synthetic-9-9"), "stamp": ""})
+    with pytest.raises(InventoryUnqualified):
+        asyncio.run(inventory.fetch_inventory(2026))
+    assert not schedule.espn_paused()

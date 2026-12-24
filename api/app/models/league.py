@@ -132,9 +132,12 @@ class BracketWatch(BaseModel):
     `playoff_points_leader` is the trade metric, matching the rest of the app:
     points from players an owner *received in trades*, scored in live
     title-path games. Null when nobody has any.
+    `champion_decided` is true only once the final has a result: a team with no
+    current owner is left out of `alive`, so one name there is not yet a title.
     """
 
     season: int
+    champion_decided: bool = False
     entered: int
     alive_count: int
     alive: list[OwnerRef] = Field(default_factory=list)

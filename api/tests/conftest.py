@@ -114,6 +114,20 @@ def isolate_cache_dir(request, tmp_path, monkeypatch):
     yield
 
 
+@pytest.fixture(autouse=True)
+def restore_route_overrides():
+    """Every test starts and ends with the app's real guards.
+
+    The app object is shared by the whole run. A fixture that replaced
+    ``require_admin`` and did not put it back left admin access open for each
+    later test, so a test of that guard passed or failed by file order.
+    """
+    before = fastapi_app.dependency_overrides.copy()
+    yield
+    fastapi_app.dependency_overrides.clear()
+    fastapi_app.dependency_overrides.update(before)
+
+
 @pytest.fixture()
 def app():
     return fastapi_app

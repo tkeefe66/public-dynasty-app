@@ -114,6 +114,10 @@ def bracket_placements(
     (place 1 = league champion) and the losers / toilet bracket (place 1 =
     toilet champion). Draft order is a separate league-specific rule.
 
+    A losers-bracket ``w`` names the team that ADVANCES. In a toilet bowl
+    (Sleeper ``playoff_type`` 0) that is the lower score, so it is a place in
+    the bracket and never evidence of who won the game; read points for that.
+
     Unlike :func:`bracket_results`, this returns *every* roster that played a
     game — including first-round losers — so playoff participation is no longer
     lost. A roster eliminated before any placement game (rare brackets without

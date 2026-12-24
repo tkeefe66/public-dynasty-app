@@ -25,7 +25,7 @@ def apply_current_results(entry, supporting, raw):
     from app.services.rating_signals import compute_rating_signals
 
     year = max(entry.league_season_by_id.values())
-    effective, coverage = apply_coverage(entry, supporting, year, raw)
+    effective, coverage = apply_coverage(entry, supporting, year, raw, live=True)
     if coverage.season_league_id != entry.league_id:
         raise ValueError('Current Results coverage belongs to another league.')
     outcomes, _, _, records = compute_rating_signals(

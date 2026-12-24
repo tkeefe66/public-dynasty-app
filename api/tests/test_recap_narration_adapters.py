@@ -175,11 +175,20 @@ async def test_descriptive_provider_drift_passes_and_identity_or_price_drift_sto
     drifted = copy.deepcopy(approval["metadata"])
     drifted.setdefault("model", {})["maximum_text_length_per_request"] = 123456
     drifted.setdefault("voice", {})["available_for_tiers"] = ["changed"]
-    with caplog.at_level("WARNING"):
+    with caplog.at_level("INFO"):
         evidence = await el.validate_preflight(None, stage, {"report": drifted})
     # Later steps compare against the calibration, so the binding must not move.
     assert evidence == same
     assert "model.maximum_text_length_per_request" in caplog.text
+    # Accepted drift lasts until the next calibration, so it is not a warning.
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
+    # Mutation: tolerate the limit whatever it says, or demand the calibrated one.
+    drifted["model"]["maximum_text_length_per_request"] = 2000
+    assert await el.validate_preflight(None, stage, {"report": drifted}) == same
+    for short in (1999, 0, "5000"):
+        drifted["model"]["maximum_text_length_per_request"] = short
+        with pytest.raises(Held, match="media_preflight_text_limit"):
+            await el.validate_preflight(None, stage, {"report": drifted})
     for section, key, value in (("model", "model_rates", {"changed": 1}), ("model", "token_cost_factor", 99),
                                 ("subscription", "tier", "another"), ("sharing", "rate", 9), ("voice", "brand_new", 1)):
         report = copy.deepcopy(approval["metadata"])

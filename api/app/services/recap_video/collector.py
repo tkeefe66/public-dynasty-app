@@ -12,13 +12,13 @@ from sqlalchemy import select
 from app.services.analyst_store import AnalystStore
 from app.services.generation.models import LeagueSeason
 from app.services.generation.recap_models import RecapEpisode, RecapObservation, RecapScheduleInventory
-from app.services.generation.store import dump, lock_control
+from app.services.generation.store import digest, dump, lock_control
 from app.services.name_override_store import NameOverrideStore
 from app.services.recap_video.contracts import EpisodeKey
 from app.services.recap_video.periods import build_participants, period_release, scoring_period
 from app.services.recap_video import readiness
 from sleeper_dynasty.api.nfl_inventory import fetch_inventory, week_evidence
-from sleeper_dynasty.api.nfl_schedule import fetch_week_evidence
+from sleeper_dynasty.api.nfl_schedule import EspnPaused, fetch_week_evidence
 from sleeper_dynasty.api.yahoo import YahooRateLimitError
 
 log = logging.getLogger(__name__)
@@ -53,6 +53,18 @@ def _scores(rows):
     return rows
 
 
+def source_receipt(result):
+    """Which source answered, and a digest of what it said, without the answer.
+
+    Every fact taken from a response is already in the snapshot. Keeping each
+    raw response and its parsed copy as well made one observation several times
+    larger than its facts, about 100 MB a day across the leagues.
+    """
+    kept = {k: v for k, v in result.items() if k not in ("raw", "data", "games")}
+    content = result.get("raw", result.get("data", result.get("games")))
+    return {**kept, "content_digest": digest(content)} if content is not None else kept
+
+
 def source_facts(snapshot):
     """Full competitive data for later claims, separate from any trimmed prose."""
     return readiness.competitive_facts(snapshot)
@@ -72,6 +84,10 @@ def edition_from_snapshot(snapshot, *, generated_at, facts_digest=None):
             "tied": winner is None, "score_tied": margin == 0, "blowout": margin >= 30,
             "nailbiter": margin <= 5, "scope": pair["scope"], "status": pair["status"],
             "result_source": pair["source_id"], "result": pair["result"]})
+        if pair.get("lower_score_advances"):
+            matchups[-1]["bracket_note"] = (
+                "Toilet bowl: the higher score won this game, and the LOWER score moves on toward last place. "
+                "In bracket.losers, w names the team that moves on, not the team that won.")
     facts = {"week": snapshot["week"], "period_id": snapshot["period_id"], "text_contract": "period-text-v1",
         "league_name": snapshot.get("league_name", "League"), "matchups": matchups,
         "standings": [], "high_scorer": None, "low_scorer": None,
@@ -218,6 +234,9 @@ async def _collect_recap(client, league_id, cache_dir, fence, now: int, *, force
     errors = [f"{name}:{s.get('error', 'invalid_shape')}" for name, s in sources.items() if not s.get("ok")]
     if league and str(league.get("season")) != str(season.season):
         errors.append("league_season_identity_conflict")
+    # A current week this app cannot model says nothing about earlier weeks, so
+    # it never becomes one of their source errors.
+    current_failure = []
     current_period_id, current_week = "", 0
     if state and league and int(state.get("season", 0)) == int(league.get("season", 0)):
         week = min(18, int(state.get("week", 0)) - 1)
@@ -233,10 +252,12 @@ async def _collect_recap(client, league_id, cache_dir, fence, now: int, *, force
                 ):
                     periods[current_period_id] = current
             except ValueError as exc:
-                if '.l.' in league_id and str(exc) == 'playoff_round_timing_unsupported':
-                    log.warning('Yahoo postseason recap unsupported league=%s week=%s; continuing earlier weekly reconciliation', league_id, week)
+                if str(exc) in ("playoff_round_timing_unsupported", "playoff_format_unsupported"):
+                    # Retrying cannot change a league's playoff format.
+                    log.warning("Postseason recap unsupported league=%s week=%s reason=%s; continuing earlier weekly reconciliation",
+                                league_id, week, exc)
                 elif str(exc) != "season_finished":
-                    errors.append(str(exc))
+                    current_failure.append(str(exc))
         if catch_up:
             # Earlier weeks of this season nobody collected. Newest first, a
             # few per pass, so one collection stays small. A week whose rules
@@ -254,7 +275,7 @@ async def _collect_recap(client, league_id, cache_dir, fence, now: int, *, force
                     added += 1
     if not isinstance(rosters, list) or not isinstance(users, list):
         errors.append("participant_inventory_unavailable")
-    if existing and not periods and not errors:
+    if existing and not periods and not errors and not current_failure:
         return True
     inventory = None
     try:
@@ -269,15 +290,17 @@ async def _collect_recap(client, league_id, cache_dir, fence, now: int, *, force
                 stored = await stored_inventory(db, season.season)
         if stored:
             inventory, inventory_version = stored
-            log.warning("Recap schedule source unreachable league=%s (%s); using stored inventory revision=%s",
+            # A refusal is reported once where it happens, not once per league.
+            log.log(logging.DEBUG if isinstance(exc, EspnPaused) else logging.WARNING,
+                    "Recap schedule source unreachable league=%s (%s); using stored inventory revision=%s",
                         league_id, type(exc).__name__, inventory.get("revision", "")[:12])
         else:
             errors.append("schedule_inventory_unqualified:" + type(exc).__name__)
             log.exception("Recap schedule qualification failed league=%s; retry source collection", league_id)
             inventory = None
     if not periods:
-        if errors:
-            raise RuntimeError("recap_collection_failed: " + "; ".join(errors))
+        if errors or current_failure:
+            raise RuntimeError("recap_collection_failed: " + "; ".join([*errors, *current_failure]))
         return True
     try:
         await refresh_player_metadata(client, cache_dir, force=force)
@@ -288,10 +311,11 @@ async def _collect_recap(client, league_id, cache_dir, fence, now: int, *, force
     aliases = NameOverrideStore(cache_dir=cache_dir).read(league_id)
     names = {u["user_id"]: (u.get("metadata") or {}).get("team_name") or u.get("display_name") or u["user_id"] for u in users or []}
     roster_data = [{**r, "owner_name": aliases.get(r.get("owner_id"), names.get(r.get("owner_id"), r.get("owner_id")))} for r in rosters or []]
-    failure = list(errors)
+    failure = [*errors, *current_failure]
     for period in periods.values():
         period.setdefault("round_type", settings.get("playoff_round_type"))
         period.setdefault('provider', settings.get('recap_provider'))
+        period.setdefault("playoff_type", settings.get("playoff_type"))
         period["roster_positions"] = (league or {}).get("roster_positions")
         scores, observed, period_errors = {}, [], list(errors)
         settled = None
@@ -337,7 +361,7 @@ async def _collect_recap(client, league_id, cache_dir, fence, now: int, *, force
             "observed_games": sorted(observed, key=lambda g: g["event_id"]),
             "schedule_revision": (inventory or {}).get("revision", ""), "source_errors": period_errors,
             "eligible_at": period_release(expected, period["nfl_weeks"]) if expected and all(any(g["week"] == w for g in expected) for w in period["nfl_weeks"]) else 0,
-            "sources": period_sources, "source_pointers": {"inventory_version": inventory_version if inventory else None},
+            "sources": {name: source_receipt(s) for name, s in period_sources.items()}, "source_pointers": {"inventory_version": inventory_version if inventory else None},
             "provider_timestamps": {name: s.get("provider_timestamp", "") for name, s in period_sources.items()}}
         async with fence() as db:
             ident = await readiness.observe_period(db, EpisodeKey(series_id, season.season, period["period_id"]), snapshot, now)

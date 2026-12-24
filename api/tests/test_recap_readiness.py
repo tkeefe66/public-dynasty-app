@@ -179,7 +179,7 @@ def test_actual_round_rules_define_episode_membership(kind, weeks):
 
 def test_unknown_or_ambiguous_round_rules_hold():
     from app.services.recap_video.periods import scoring_period
-    for kind, bracket in [(99, {"ok": True}), (1, {"ok": True, "winners": [{"r": 3}], "losers": [{"r": 2}]})]:
+    for kind, bracket in [(99, {"ok": True}), (1, {"ok": True, "winners": [], "losers": []})]:
         with pytest.raises(ValueError, match="playoff_.*"):
             scoring_period(17, {"playoff_week_start": 15, "playoff_round_type": kind, "playoff_teams": 6}, bracket)
 
@@ -364,7 +364,9 @@ async def test_immutable_observations_stability_and_rollover(maker):
         assert row.lifecycle == "ready" and row.admitted_at == 4600
         records = list((await db.scalars(select(RecapObservation).where(RecapObservation.episode_id == ident))).all())
         before = {r.id: r.snapshot_json for r in records}
-        assert len(before) == 5
+        # First sighting, then the week becoming ready. Three identical
+        # collections in between moved the clock and stored nothing.
+        assert (len(before), row.observed_at, row.stable_since) == (2, 4600, 1000)
         db.add(LeagueSeason(league_id="next-season", series_id="series", provider="sleeper",
                            provider_key="next-season", season=2027, latest_week=1))
     async with maker.begin() as db:

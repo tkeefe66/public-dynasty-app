@@ -162,3 +162,69 @@ async def test_completed_previous_week_is_rechecked_after_rollover(maker, monkey
     assert prior['status'] == expected
     assert prior.get('recoverable') is False
     assert prior['video'] == video
+
+
+async def _collect_one(maker, monkeypatch, tmp_path, client, provider, league_id, week, kickoff, now):
+    from app.services.recap_monitor import collect as source
+    from app.services.recap_monitor.runner import Config
+    from app.db.models import LeagueMembership, User
+    from app.services.generation.models import LeagueSeries, LeagueSeason
+    monkeypatch.setenv('TRADE_GRADER_ADMIN_EMAILS', 'owner@example.test')
+    async with maker.begin() as db:
+        db.add(User(id='owner', google_sub='synthetic', email='owner@example.test', is_admin=True))
+        db.add(LeagueSeries(id='series', name='Synthetic'))
+        db.add(LeagueSeason(league_id=league_id, series_id='series', season=2026,
+                            provider=provider, provider_key=league_id, verified_at=1))
+    async with maker.begin() as db:
+        db.add(LeagueMembership(user_id='owner', league_id=league_id))
+    game = dict(event_id='game', week=week, home='H', away='A', kickoff=kickoff)
+    async def inventory(*args): return dict(games=[game])
+    async def evidence(*args): return dict(games=[{**game, 'completed': False, 'status': 'STATUS_IN_PROGRESS'}])
+    async def connected(*args, **kwargs): return client
+    class State:
+        async def get_nfl_state(self): return dict(season=2026, season_type='regular', week=week)
+        async def close(self): pass
+    monkeypatch.setattr(source, 'SleeperClient', State)
+    monkeypatch.setattr(source, 'fetch_inventory', inventory)
+    monkeypatch.setattr(source, 'fetch_week_evidence', evidence)
+    monkeypatch.setattr(source, 'connected_client', connected)
+    now = int(datetime.fromisoformat(now).timestamp())
+    return await source.collect(Config('owner', ('series',), 2026, 7, now), maker, tmp_path, now, {})
+
+
+@pytest.mark.asyncio
+async def test_a_yahoo_playoff_week_is_read_without_a_bracket(maker, monkeypatch, tmp_path):
+    """Production from 2026-12-22T05:31: AttributeError every hour, because the
+    Yahoo client has no bracket call and the monitor asked for one in week 15."""
+    from types import SimpleNamespace
+
+    class Yahoo:  # deliberately has no get_winners_bracket
+        async def get_league(self, *args):
+            return SimpleNamespace(playoff_week_start=15, playoff_round_type=0, num_playoff_teams=6), None
+        async def get_recap_source(self, path):
+            assert path == '/league/470.l.1'
+            return dict(data=dict(settings=dict(recap_provider='yahoo', end_week=17, playoff_week_start=15,
+                                                playoff_round_type=0, playoff_teams=6)))
+        async def close(self): pass
+    items = await _collect_one(maker, monkeypatch, tmp_path, Yahoo(), 'yahoo', '470.l.1', 15,
+                               '2026-12-20T18:00:00Z', '2026-12-21T22:31:00-07:00')
+    assert [(i['status'], i['reason'], i['period']['period_id']) for i in items] == [
+        ('waiting', 'games_unfinished', 'playoff:1')]
+
+
+@pytest.mark.asyncio
+async def test_a_read_failure_says_which_league_and_why(maker, monkeypatch, tmp_path, caplog):
+    from types import SimpleNamespace
+
+    class Sleeper:
+        async def get_league(self, *args):
+            return SimpleNamespace(playoff_week_start=14, playoff_round_type=0, num_playoff_teams=5), None
+        async def get_winners_bracket(self, lid): return [{'r': 1}]
+        async def get_losers_bracket(self, lid): return []
+        async def close(self): pass
+    with caplog.at_level('WARNING'):
+        items = await _collect_one(maker, monkeypatch, tmp_path, Sleeper(), 'sleeper', 'league-9', 14,
+                                   '2026-12-13T18:00:00Z', '2026-12-14T22:31:00-07:00')
+    assert items[0]['reason'] == 'playoff_format_unsupported'
+    for part in ('league=league-9', 'name=Synthetic', 'week=14', 'ValueError', 'playoff_format_unsupported'):
+        assert part in caplog.text

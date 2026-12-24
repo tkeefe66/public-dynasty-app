@@ -159,18 +159,83 @@ def make_coverage(entry, supporting, season, *, verified_by, evidence_sha256):
     )
 
 
-def apply_coverage(entry, supporting, season, raw):
+def unreconciled_seasons(entry, supporting, policy):
+    """Finished included seasons that no longer prove themselves.
+
+    A season proves itself when its weekly games reproduce the provider's own
+    record for every team, median game included, and its title is decided. That
+    is the check the import made; it does not depend on the import's digest.
+    """
+    from sleeper_dynasty.engine.brackets import title_path
+    from sleeper_dynasty.engine.standings import standings_as_of
+
+    records = (supporting.get("source_roster_records_by_league")
+               or supporting.get("roster_records_by_league") or {})
+    bad = []
+    for lid, year in policy.league_seasons.items():
+        if year not in policy.included_seasons or year == policy.season:
+            continue
+        start = int((supporting.get("playoff_week_start_by_league") or {}).get(lid) or 0)
+        rows = standings_as_of(
+            supporting.get("matchups") or {}, league_id=lid, through_week=start - 1,
+            playoff_week_start=start, roster_to_user=entry.roster_to_user_by_league.get(lid, {}),
+            median_game=bool((supporting.get("median_game_by_league") or {}).get(lid)))
+        played = {r.roster_id: (r.wins, r.losses, r.ties) for r in rows}
+        official = {int(rid): (int(r.get("wins") or 0), int(r.get("losses") or 0), int(r.get("ties") or 0))
+                    for rid, r in (records.get(lid) or {}).items()}
+        normalized = (supporting.get("postseason_results_by_league") or {}).get(lid)
+        if normalized is not None:
+            decided = any(r.get("champion") for r in normalized.values())
+        else:
+            try:
+                final = title_path((supporting.get("winners_bracket_by_league") or {}).get(lid) or [])[1]
+            except ValueError:
+                final = None
+            decided = bool(final and isinstance(final.get("w"), int))
+        if not played or played != official or not decided:
+            bad.append(year)
+    return sorted(bad)
+
+
+def apply_coverage(entry, supporting, season, raw, *, live=False):
+    """``live`` is for the season being played, whose source changes every week.
+
+    The import binds one digest over the whole history, current season
+    included, so each new score made it stale and nothing in the app could
+    renew it: Current and All ratings went away for good after the first week.
+    A live season is therefore allowed to move, provided membership and league
+    history are exactly as reviewed and every finished included season still
+    reconciles with the provider's record. Which seasons are excluded never
+    changes here.
+    """
     policy = ResultsCoverage.model_validate(raw)
     lids = {lid: y for lid, y in entry.league_season_by_id.items() if y <= season}
     if (
         policy.season != season
         or policy.league_seasons != lids
         or policy.identity_version != entry.owner_identity_version
-        or policy.source_sha256 != source_digest(entry, supporting, season)
     ):
         raise ValueError(
-            "Historical Results source or owner identity changed. Revalidate provisional coverage."
+            "Historical Results league history or owner identity changed. Revalidate provisional coverage."
         )
+    source = source_digest(entry, supporting, season)
+    if policy.source_sha256 != source:
+        if not live:
+            raise ValueError(
+                "Historical Results source changed. Revalidate provisional coverage."
+            )
+        unproven = unreconciled_seasons(entry, supporting, policy)
+        if unproven:
+            raise ValueError(
+                "Historical Results source changed and finished seasons no longer match the "
+                f"provider's records ({', '.join(map(str, unproven))}). Revalidate provisional coverage."
+            )
+        policy = policy.model_copy(update={
+            "source_sha256": source,
+            # Points approvals for a season still being played expire with its totals.
+            "approved_points_resolutions": [
+                a for a in policy.approved_points_resolutions if a.season != season],
+        })
     filtered = {lid: y for lid, y in lids.items() if y in policy.included_seasons}
     # Start with raw records even in a preview, so exact approvals apply once.
     records = deepcopy(

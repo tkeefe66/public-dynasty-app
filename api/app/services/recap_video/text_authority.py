@@ -6,15 +6,12 @@ from sqlalchemy import select
 from app.services.generation.models import ArtifactHead, ContentArtifact, GenerationAudit, GenerationOperation, GenerationOutbox, ProviderAttempt
 from app.services.generation.store import Held, digest
 from app.services.generation.recap_models import RecapObservation
-from app.services.recap_video.readiness import competitive_facts, evaluate_readiness
+from app.services.recap_video.readiness import change_view, evaluate_readiness
 
 
 def text_source_digest(edition, source):
-    facts = competitive_facts(source)
-    if period_local(edition):
-        from sleeper_dynasty.llm.recap_packet import period_text_source
-        facts = period_text_source(facts)
-    return digest(facts)
+    """What this text was written from. Bench scores only matter to older text."""
+    return digest(change_view(source, bench=not period_local(edition)))
 
 
 def period_local(edition):

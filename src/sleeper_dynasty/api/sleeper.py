@@ -241,7 +241,7 @@ class SleeperClient:
         Empty successful brackets and failed requests are distinct evidence.
         """
         source = BASE_URL + path
-        log.info("Fetching recap evidence source=%s", source)
+        log.debug("Fetching recap evidence source=%s", source)
         try:
             response = await self._client.get(path)
             response.raise_for_status()

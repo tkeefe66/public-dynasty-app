@@ -754,3 +754,37 @@ async def test_full_week_from_unfinished_games_to_next_week(maker, tmp_path, mon
         older = await changed_source(db, episode_identity('series', 2026, '4'), '107')
         await observe_period(db, EpisodeKey('series', 2026, '4'), older, 60000)
         assert [e['week'] for e in (await analyst_archive('synthetic', db))['editions']] == [5]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('budget, earlier, expected', [(0.0, 0, 0), (50.0, 0, 4), (50.0, 2, 4), (50.0, 3, 0)])
+async def test_with_a_monthly_limit_a_corrected_week_is_rewritten_at_most_three_times(
+        maker, tmp_path, monkeypatch, budget, earlier, expected):
+    # Mutation: leave corrected weeks hidden once the first recap used its calls,
+    # or rewrite them without any bound of their own.
+    from app.repositories.app_settings import set_monthly_budget
+    from app.services.generation import planner
+    from app.services.generation.models import GenerationOperation, GenerationPolicy, ProviderAttempt
+    from app.services.recap_video.automatic_correction import KEY, allowance
+    await published(maker, tmp_path, monkeypatch)
+    planner._history_memo.clear()
+    async with maker.begin() as db:
+        root = await db.get(GenerationOperation, 'original')
+        payload = json.loads(root.payload_json)
+        root.payload_json = dump({**payload, 'season': 2026, 'week': 4})
+        root.max_calls = root.calls
+        policy = await db.get(GenerationPolicy, 'app')
+        settings = json.loads(policy.value_json)
+        settings['features']['analyst']['max_calls'] = 4
+        policy.value_json = dump(settings)
+        await set_monthly_budget(db, budget)
+        for number in range(earlier):
+            db.add(GenerationOperation(id=f'correction-{number}', kind='generation', feature='analyst',
+                league_id='synthetic', series_id='series', subject=root.subject, state='succeeded', calls=1,
+                max_calls=4, epoch=root.epoch, payload_json=dump({KEY: {'root_operation_id': root.id}}),
+                authorization_key=f'correction-{number}'))
+            db.add(ProviderAttempt(operation_id=f'correction-{number}', stage=1, generation=1, request_json='{}',
+                request_digest='d', model='m', state='received', usage_state='known', cost_microusd=1))
+        await db.flush()
+        assert await allowance(db, root.subject, root.id) == expected
+    planner._history_memo.clear()

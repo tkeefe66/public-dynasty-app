@@ -23,6 +23,7 @@ MEDIA_KINDS = frozenset({"preflight", "narrate", "speech_check", "render", "medi
 LIFECYCLE = {"narrate": "narration", "speech_check": "speech_check", "render": "rendering", "media_check": "media_check"}
 BACKOFF = (60, 300, 900)
 PREFLIGHT_MAX_AGE = 3600
+PREFLIGHT_MAX_WAIT = 86400
 # API integration seams, deliberately unconfigured. Each is a concrete adapter,
 # not a remotely configurable callable, import path, or client success flag.
 PREFLIGHT_CONFIG = None  # () -> exact nonsecret provider/voice/config snapshot
@@ -109,8 +110,65 @@ async def _preflight_current(db, stage):
     return episode, config
 
 
-async def prepare_preflight(db, episode_id, *, actor_id, reason):
-    """Explicit API-owned free metadata checkpoint; no script or paid authority."""
+async def preflight_use(db, episode):
+    """What a preflight would unlock for this episode, and since when.
+
+    None means nothing can use one. A `since` of None is work in progress that
+    needs a current proof for as long as it runs; a time starts the renewal
+    backoff in prepare_preflight. Raises Held when the article itself is what
+    stands in the way. Every episode used to get a new preflight every hour
+    whatever its state, and those took every media worker launch of the day.
+    """
+    from app.services.generation.commands import REWRITE
+    from app.services.recap_video.admin_actions import active_stages
+    from app.services.recap_video.contracts import _published_article, bind_delivered_article
+    job = await db.scalar(select(GenerationOperation).where(
+        GenerationOperation.subject == "recap_video:" + episode.episode_id,
+        GenerationOperation.kind == "generation").order_by(
+        GenerationOperation.created_at.desc(), GenerationOperation.updated_at.desc()).limit(1))
+    if episode.lifecycle == "scripting" and job and job.state == "cancelled" and job.reason == REWRITE:
+        # Self-repair closed the failed script so it can be written again. Only
+        # a ready episode is offered for writing, so without this it never was.
+        episode.lifecycle = "ready"
+        audit(db, "api-projector", "recap_script_reopened", episode.episode_id,
+            "The failed script was closed for rewriting; the episode is ready for a script again")
+    if episode.lifecycle in ("ready", "waiting_for_article"):
+        await bind_delivered_article(db, episode)
+        article = await _published_article(db, episode)
+        control = await lock_control(db)
+        if json.loads(control.breakers_json).get("recap_video", {}).get("open"):
+            return None
+        written = await db.get(ContentArtifact, article["artifact_id"])
+        return dict(since=max(written.created_at, job.updated_at if job else 0))
+    if episode.lifecycle == "scripting" and job:
+        if job.state in ("queued", "running"):
+            return dict(since=None)
+        if job.state == "held" and job.reason.startswith("media_qualification"):
+            return dict(since=job.updated_at)
+    head = await db.scalar(select(ContentArtifact).join(ArtifactHead, ArtifactHead.artifact_id == ContentArtifact.id)
+        .where(ArtifactHead.subject == "recap_video:" + episode.episode_id))
+    stages = await active_stages(db, episode.episode_id)
+    if head and not any(row.script_id == head.id for row in stages):
+        return dict(since=head.created_at)
+    if any(row.state in ("queued", "running") or row.state == "held" and row.reason.startswith("media_qualification")
+            for row in stages):
+        return dict(since=None)
+    finished = [row.id for row in stages if row.kind == "media_check" and row.state == "succeeded"]
+    if episode.lifecycle == "review" and finished:
+        from app.services.generation.models import GenerationAudit
+        checked = await db.scalar(select(GenerationAudit.created_at).where(GenerationAudit.target.in_(finished),
+            GenerationAudit.action == "media_succeeded").order_by(GenerationAudit.created_at.desc()).limit(1))
+        return dict(since=checked or 0)
+    return None
+
+
+async def prepare_preflight(db, episode_id, *, actor_id, reason, use=None):
+    """Explicit API-owned free metadata checkpoint; no script or paid authority.
+
+    `use` is preflight_use's answer and marks an automatic renewal, which backs
+    off from one hour to a day while nothing consumes the proof. An operator's
+    own request passes nothing and never waits.
+    """
     control = await lock_control(db)
     episode = await db.get(RecapEpisode, episode_id)
     if not episode:
@@ -122,10 +180,17 @@ async def prepare_preflight(db, episode_id, *, actor_id, reason):
     policy_digest = digest([config["policy"]["features"]["recap_video"], config["revisions"]])
     rows = list((await db.scalars(select(RecapStage).where(RecapStage.episode_id == episode_id,
         RecapStage.kind == "preflight").order_by(RecapStage.revision.desc()))).all())
+    recalibrated, spent = False, []
     for row in rows:
-        if (row.input_digest == digest(inputs) and row.policy_digest == policy_digest
-                and row.epoch == control.epoch and row.state in ("queued", "running", "succeeded")
-                and row.created_at + PREFLIGHT_MAX_AGE > stamp()):
+        same = (row.input_digest == digest(inputs) and row.policy_digest == policy_digest
+                and row.epoch == control.epoch)
+        if same and row.state in ("succeeded", "needs_attention"):
+            spent.append(row)
+        # Waiting for a worker is not age: an unclaimed request proves nothing
+        # yet, so replacing it hourly only added rows. The hour a proof is good
+        # for starts when it is recorded (complete_stage).
+        if same and (row.state in ("queued", "running")
+                or row.state == "succeeded" and row.created_at + PREFLIGHT_MAX_AGE > stamp()):
             await _current(db, row, now=stamp())
             if row.state == "succeeded":
                 from app.services.recap_video import elevenlabs
@@ -135,11 +200,18 @@ async def prepare_preflight(db, episode_id, *, actor_id, reason):
                     if evidence.get("qualification_revision") != approved["revision"]:
                         # Keep completed evidence immutable; queue fresh free proof
                         # after a new calibration instead of reusing its old approval.
+                        recalibrated = True
                         continue
             return row
         if row.state in ("queued", "running"):
             row.state, row.reason, row.lease_until = "held", "media_preflight_inputs_changed", 0
             row.generation += 1
+    if use is not None and spent and not recalibrated:
+        since = use["since"]
+        unused = 1 if since is None else max(1, sum(row.created_at >= since for row in spent))
+        wait = min(PREFLIGHT_MAX_AGE * 2 ** min(unused - 1, 10), PREFLIGHT_MAX_WAIT)
+        if spent[0].created_at + wait > stamp():
+            return spent[0]
     job = GenerationOperation(kind="media_preflight", feature="recap_video", league_id=episode.league_id,
         series_id=episode.series_id, actor_id=actor_id, actor_kind="admin", state="succeeded", epoch=control.epoch,
         payload_json=dump(inputs), request_digest=digest(inputs), reason=reason)
@@ -437,6 +509,7 @@ async def complete_stage(db, stage_id: str, generation: int, epoch: str, input_d
             result = {**result, "report": _evidence(verified, row.episode_id)}
         row.result_json, row.state = dump(result), "succeeded"
         if row.kind == "preflight":
+            row.created_at = now  # its hour of validity starts with the proof, not the request
             await db.flush()
             held = (await db.scalars(select(RecapStage).where(RecapStage.episode_id == row.episode_id,
                 RecapStage.state == "held", RecapStage.reason == "media_qualification_expired"))).all()
@@ -750,13 +823,18 @@ async def advance_media(maker):
                 continue
             try:
                 async with db.begin_nested():
+                    use = await preflight_use(db, episode)
+                if use is None:
+                    await preparation_attention(db, episode_id)
+                    continue
+                async with db.begin_nested():
                     from app.services.recap_video.qualification import qualification_status
                     from app.services.generation.recap_models import RecapStandingAuthorization
                     qualified=await qualification_status(db,episode.series_id,episode.season)
                     if qualified['automatic']:
                         standing=await db.get(RecapStandingAuthorization,qualified['standing_id'])
                         await prepare_preflight(db,episode.episode_id,actor_id=standing.actor_id,
-                            reason='Current season standing policy metadata verification')
+                            reason='Current season standing policy metadata verification', use=use)
                     else:
                         # Automatic creation is separately authorized by feature
                         # policy. Initial finished-preview reviews gate publication,
@@ -767,7 +845,7 @@ async def advance_media(maker):
                             from app.services.recap_video.qualification import calibration
                             calibrated = await calibration(db, episode.series_id, episode.season)
                             await prepare_preflight(db, episode.episode_id, actor_id=calibrated.actor_id,
-                                reason='Automatic weekly creation under current calibrated policy; publication review remains separate')
+                                reason='Automatic weekly creation under current calibrated policy; publication review remains separate', use=use)
                 # A queued free preflight is useful durable progress. Waiting for
                 # its result must not roll that stage back with script admission.
                 async with db.begin_nested():

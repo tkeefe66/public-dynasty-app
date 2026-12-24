@@ -61,13 +61,13 @@ def _ktc_value(
     if isinstance(asset, PlayerAsset):
         v = ktc.get(asset.player_id)
         if v is None:
-            log.warning("No KTC value for player %s (%s)", asset.player_id, asset.name)
+            log.debug("No KTC value for player %s (%s)", asset.player_id, asset.name)
         return _from_ktc(v)
     if isinstance(asset, PickAsset):
         if asset.drafted_player_id is not None and not ignore_drafted_player:
             v = ktc.get(asset.drafted_player_id)
             if v is None:
-                log.warning(
+                log.debug(
                     "No KTC value for drafted pick player %s (%s, %d round %d)",
                     asset.drafted_player_id, asset.drafted_player_name,
                     asset.season, asset.round,

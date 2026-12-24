@@ -1,6 +1,7 @@
 """Schedule-first inspection. All external calls are free provider reads."""
 import json
 import logging
+import re
 from datetime import datetime, time, timedelta
 
 import httpx
@@ -97,13 +98,19 @@ async def collect(config, maker, cache_dir, now, previous):
                 client = await connected_client(season.league_id, db=db, user_id=config.owner_id)
             try:
                 league, _ = await client.get_league(season.league_id)
+                rules = dict(playoff_week_start=league.playoff_week_start,
+                    playoff_round_type=league.playoff_round_type, num_playoff_teams=league.num_playoff_teams)
                 bracket = {'ok': True, 'winners': [], 'losers': []}
-                if week >= league.playoff_week_start:
+                if season.provider == 'yahoo':
+                    # Yahoo has no bracket to read. Its recap source carries the
+                    # rules scoring_period needs for a Yahoo postseason week.
+                    source = await client.get_recap_source('/league/' + season.league_id)
+                    rules = source['data']['settings']
+                elif week >= league.playoff_week_start:
                     bracket.update(winners=await client.get_winners_bracket(season.league_id),
                                    losers=await client.get_losers_bracket(season.league_id))
                 try:
-                    period = scoring_period(week, dict(playoff_week_start=league.playoff_week_start,
-                        playoff_round_type=league.playoff_round_type, num_playoff_teams=league.num_playoff_teams), bracket)
+                    period = scoring_period(week, rules, bracket)
                 except ValueError as exc:
                     if str(exc) != 'season_finished':
                         raise
@@ -177,10 +184,12 @@ async def collect(config, maker, cache_dir, now, previous):
                 observations.append({**base, 'status': 'inactive', 'reason': 'season_finished'})
             else:
                 # Retry source/access failures before escalating a persistent problem.
-                log.warning('Recap monitor source failed type=%s', type(exc).__name__)
-                reason = str(exc) if isinstance(exc, ValueError) and str(exc) in (
-                    'monitor_owner_membership_required', 'verified_league_series_mapping_required',
-                    'monitor_authorization_ceiling_changed') else 'source_or_authority_unavailable'
+                log.warning('Recap monitor source failed league=%s name=%s season=%s week=%s type=%s: %s',
+                            base.get('league_id', series_id), base.get('league_name', ''), year, week,
+                            type(exc).__name__, str(exc)[:300])
+                # Our own named causes are safe to mail; any other text is not.
+                reason = (str(exc) if isinstance(exc, ValueError) and re.fullmatch(r'[a-z]+(_[a-z]+)+', str(exc))
+                          else 'source_or_authority_unavailable')
                 observations.append({**base, 'reason': reason, 'progress': reason,
                                      'recoverable': False,
                                      'action': 'Review source access or league mapping; no replacement writing authorized'})

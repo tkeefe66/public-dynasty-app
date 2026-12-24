@@ -39,6 +39,24 @@ from app.services.generation.transport import AnthropicTransport
 log = logging.getLogger(__name__)
 
 
+_not_written: dict[str, str] = {}
+
+
+def note_not_written(candidate, reason):
+    """Say once per reason why ready content is not being written.
+
+    Both places that turn a candidate away were silent, so a week with no
+    recap left nothing behind that explained it.
+    """
+    if _not_written.get(candidate.key) == reason:
+        return
+    if len(_not_written) >= 2000:
+        _not_written.clear()
+    _not_written[candidate.key] = reason
+    log.info("automatic writing waits feature=%s league=%s event=%s reason=%s",
+             candidate.feature, candidate.league_id, candidate.event, reason)
+
+
 async def automatic_candidates(db, *, rotate=False):
     """Share eligibility between free authorization preflight and locked admission."""
     candidates = (await db.scalars(select(GenerationCandidate).where(
@@ -64,8 +82,10 @@ async def automatic_candidates(db, *, rotate=False):
         from app.services.generation.planner import automatic_eligibility
         season = await db.get(LeagueSeason, candidate.league_id)
         import json
-        if not season or await automatic_eligibility(db, season, candidate.feature,
-                json.loads(candidate.payload_json), stamp()):
+        refused = "league_season_missing" if not season else await automatic_eligibility(
+            db, season, candidate.feature, json.loads(candidate.payload_json), stamp())
+        if refused:
+            note_not_written(candidate, refused)
             continue
         # A paid narrative is generated once per semantic event. Refreshes,
         # model changes and prompt edits never create a new authorization.
@@ -121,7 +141,8 @@ async def admit_automatic(maker):
                         reason="Automatic generation for a new eligible event", authorization_key=key)
                     candidate.eligible_at = 0
                     break
-                except Held:
+                except Held as exc:
+                    note_not_written(candidate, exc.code)
                     continue
 
 

@@ -52,7 +52,7 @@ def test_saved_reception_scoring_overrules_paid_review(writer_factory, label, re
     packet['source_snapshot'] = {'scoring_settings': {'rec': rec}}
     text = f'In a league with {label} scoring, every catch matters.'
     writer, requests = writer_factory([
-        _message([_text(text)]), _message([_verdict()], stop_reason='tool_use')])
+        _message([_text(text)]), _message([_verdict()], stop_reason='tool_use')], max_calls=2)
     if valid:
         assert writer.write(ArchivedPacket(packet)) == text
     else:
@@ -74,13 +74,34 @@ def test_canonical_week_packet_cannot_prove_historical_scoring_records(writer_fa
     packet = _facts().to_dict()
     packet['source_snapshot'] = {'scoring_settings': {'rec': '1'}}
     writer, requests = writer_factory([
-        _message([_text(claim)]), _message([_verdict()], stop_reason='tool_use')])
+        _message([_text(claim)]), _message([_verdict()], stop_reason='tool_use')], max_calls=2)
     if valid:
         assert writer.write(ArchivedPacket(packet)) == claim
     else:
         with pytest.raises(ValueError, match='historical scoring.*refusing publication'):
             writer.write(ArchivedPacket(packet))
     assert len(requests) == 2
+
+
+@pytest.mark.parametrize('version', ['recap-owner-evidence-v6', None])
+def test_a_claim_only_the_app_catches_is_corrected_not_fatal(writer_factory, version):
+    # Mutation: approve, then throw the finished recap away over one wrong label.
+    from sleeper_dynasty.llm.recap_packet import ArchivedPacket
+    packet = _facts().to_dict()
+    packet['source_snapshot'] = {'scoring_settings': {'rec': '1'}}
+    writer, requests = writer_factory([
+        _message([_text('A half-PPR week.')]), _message([_verdict()], stop_reason='tool_use'),
+        _message([_passage_edits([{'passage_id': 'p1', 'after': 'A full-PPR week.'}])], stop_reason='tool_use'),
+        _message([_verdict()], stop_reason='tool_use')], grounding_version=version)
+    if version:  # A saved request keeps the behaviour it was sent under.
+        with pytest.raises(ValueError, match='scoring.*refusing publication'):
+            writer.write(ArchivedPacket(packet))
+        assert len(requests) == 2
+        return
+    assert writer.write(ArchivedPacket(packet)) == 'A full-PPR week.'
+    sent = requests[2]['messages'][-1]['content']
+    assert 'half-ppr' in sent.casefold() and 'Never answer it with a different' in sent
+    assert len(requests) == 4
 
 
 def _message(content, *, stop_reason="end_turn", output_tokens=300):
@@ -282,7 +303,7 @@ def test_usage_evidence_preserves_units_in_draft_repair_and_both_reviews(writer_
             writer.write(ArchivedPacket(packet))
     assert len(requests) == 4
     draft_index = json.loads(requests[0]["messages"][0]["content"][0]["text"].split("CLAIM EVIDENCE INDEX:\n```json\n")[1].split("\n```")[0])
-    assert draft_index["version"] == "recap-owner-evidence-v6"
+    assert draft_index["version"] == "recap-owner-evidence-v7"
     assert draft_index["score_tables"]["computed_by"] == "application"
     assert draft_index["player_usage"] == [
         {"source_id": "/facts/player_context/players/0/usage/offense_snaps", "player": "Juwan Johnson",
@@ -297,7 +318,7 @@ def test_usage_evidence_preserves_units_in_draft_repair_and_both_reviews(writer_
     assert requests[2]["messages"][0] == requests[0]["messages"][0]
     for request in requests:
         prompt = request["system"][1]["text"]
-        assert prompt.startswith("recap-owner-evidence-v6\n")
+        assert prompt.startswith("recap-owner-evidence-v7\n")
         assert "It is the ONLY source for ranks, ordinals and counts" in prompt
         assert "never routes run, touches, targets, carries, or receptions" in prompt
         assert "Audit ALL usage claims in the first review" in prompt

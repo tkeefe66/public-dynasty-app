@@ -15,6 +15,7 @@ import httpx
 
 MODEL = "eleven_v4"
 FORMAT = "mp3_44100_128"
+MAX_REQUEST_CHARACTERS = 2000
 MAX_RESPONSE = 90 * 1024 * 1024
 log = logging.getLogger(__name__)
 
@@ -91,7 +92,7 @@ def validate_request(request, rate, maximum):
             or not isinstance(request.get("inputs"), list) or len(request["inputs"]) != 1):
         raise ValueError("Qualified exact dialogue request required")
     item = request["inputs"][0]
-    if set(item) != {"voice_id", "text"} or not isinstance(item["text"], str) or not 0 < len(item["text"]) <= 2000:
+    if set(item) != {"voice_id", "text"} or not isinstance(item["text"], str) or not 0 < len(item["text"]) <= MAX_REQUEST_CHARACTERS:
         raise ValueError("Narration input character bound invalid")
     identifier(item["voice_id"])
     if 'pronunciation_dictionary_locators' in request:
@@ -430,13 +431,20 @@ async def validate_preflight(db, stage, result):
     if not isinstance(metadata, dict) or metadata.get("provenance") != "elevenlabs-readonly-v1":
         raise Held("media_preflight_metadata_changed")
     changed = metadata_changes(approved["metadata"], metadata)
+    if set(changed) - TOLERATED_FIELDS:
+        log.warning("recap narrator metadata differs from calibration fields=%s", changed)
+        raise Held("media_preflight_metadata_changed")
     if changed:
         # Field names only. The provider edits descriptive fields (tier lists,
         # model lists, length limits) without notice; demanding the whole
-        # snapshot stay identical stopped every video at this step.
-        log.warning("recap narrator metadata differs from calibration fields=%s", changed)
-    if set(changed) - TOLERATED_FIELDS:
-        raise Held("media_preflight_metadata_changed")
+        # snapshot stay identical stopped every video at this step. Accepted
+        # drift is not a warning: it stays until the next calibration.
+        log.info("recap narrator metadata drift accepted fields=%s", changed)
+    # The provider's length limit matters only against what we send.
+    limit = (metadata.get("model") or {}).get("maximum_text_length_per_request")
+    if limit is not None and (type(limit) is not int or limit < MAX_REQUEST_CHARACTERS):
+        log.warning("recap narrator length limit is below one request limit=%r request=%s", limit, MAX_REQUEST_CHARACTERS)
+        raise Held("media_preflight_text_limit")
     cfg = approved["config"]
     if (set(metadata.get("account", {})) != {"user_id", "workspace_id"}
             or canonical(metadata["account"]) != cfg["account_identity_digest"]):

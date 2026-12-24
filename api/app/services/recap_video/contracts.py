@@ -111,6 +111,47 @@ async def recent_premises(db, series_id, published_script_ids):
     return result
 
 
+async def bind_delivered_article(db, episode):
+    """Attach the reviewed article that reached readers before this episode existed.
+
+    Delivery records the article on the episode once, as it happens. An article
+    delivered first was never recorded, and nothing looked again, so a video for
+    that week waited forever on an article readers already had. Only an article
+    whose review receipts and delivery still verify is attached, and only where
+    none was recorded; its facts are checked separately in _published_article.
+    """
+    from app.services.generation.store import Held, audit
+    from app.services.recap_video.text_authority import reviewed_article
+    if episode.article_digest:
+        return False
+    try:
+        artifact, _, _ = await reviewed_article(db, episode)
+    except Held:
+        return False
+    episode.article_digest = artifact.digest
+    audit(db, "api-projector", "recap_article_bound", episode.episode_id,
+        "Reviewed article was delivered before this episode was recorded",
+        after={"artifact_id": artifact.id, "article_digest": artifact.digest})
+    return True
+
+
+async def _article_facts_current(db, episode, article):
+    """Was this article written from what the episode now records?
+
+    The two digests are compared first. They also differ when only something the
+    article never used has moved (a schedule label, a bench score), and nobody
+    rewrites a correct article for that, so the inputs themselves are compared.
+    """
+    import json
+    if json.loads(article.facts_json).get("recap_facts_digest") == episode.facts_digest:
+        return True
+    from app.services.recap_video.text_authority import current_source, text_source_digest
+    payload = json.loads(article.payload_json)
+    original = (payload.get("facts") or {}).get("source_snapshot")
+    return bool(original and text_source_digest(payload, original)
+                == text_source_digest(payload, await current_source(db, episode)))
+
+
 async def _published_article(db, episode):
     import json
     from sqlalchemy import select
@@ -132,7 +173,7 @@ async def _published_article(db, episode):
             or data.get("season") != episode.season or data.get("week") != episode.week
             or data.get("revision") != row.revision or digest(data) != row.digest):
         raise Held("recap_article_unpublished")
-    if json.loads(row.facts_json).get("recap_facts_digest") != episode.facts_digest:
+    if not await _article_facts_current(db, episode, row):
         raise Held("recap_article_facts_changed")
     return {"artifact_id": row.id, "digest": row.digest, "revision": row.revision,
             "markdown": data["markdown"], "correction_note": data.get("correction_note")}
@@ -158,7 +199,7 @@ async def prepare_script(db, episode_id, *, cache_dir, published_script_ids=()):
         "edition": {"season": row.season, "week": row.week, "facts": {"period_id": row.period_id}},
         "recap_facts_digest": row.facts_digest, "source_digest": observation.snapshot_digest,
         "observation_id": observation.id, "source_snapshot": source, "player_evidence": metadata,
-        "claims": claims, "published_article": await _published_article(db, row),
+        "claims": claims, "script_evidence_version": 2, "published_article": await _published_article(db, row),
         "recent_premises": await recent_premises(db, row.series_id, published_script_ids), "event_at": row.admitted_at}
     await require_script_inputs(db, row.series_id, row.league_id, payload, cache_dir=cache_dir)
     return payload
@@ -173,7 +214,7 @@ async def require_script_inputs(db, series_id, league_id, payload, *, cache_dir=
     from app.config import get_settings
     from app.services.generation.recap_models import RecapObservation
     from app.services.generation.store import Held, digest
-    from app.services.recap_video.readiness import require_readiness, competitive_digest, previous_competitive_digest
+    from app.services.recap_video.readiness import require_readiness, change_view, competitive_digest, previous_competitive_digest
     from sleeper_dynasty.engine.recap_video_claims import compile_claims
     row = await require_readiness(db, series_id, payload, league_id=league_id, automatic=automatic, media_checkpoint=media_checkpoint)
     if not row or payload.get("episode_id") != row.episode_id:
@@ -197,6 +238,11 @@ async def require_script_inputs(db, series_id, league_id, payload, *, cache_dir=
         raise Held("recap_player_evidence_changed")
     expected = compile_claims({**payload["source_snapshot"], "player_metadata": metadata})
     if (any(c["kind"] in ("substitution", "optimal") for c in expected["claims"])
+            and digest(change_view(payload["source_snapshot"], bench=True))
+            != digest(change_view(json.loads(latest.snapshot_json), bench=True))):
+        # Only these lines quote bench scores, so only they are fenced on them.
+        raise Held("recap_source_changed")
+    if (any(c["kind"] in ("substitution", "optimal") for c in expected["claims"])
             and payload["source_snapshot"].get("lineup_eligibility") != json.loads(latest.snapshot_json).get("lineup_eligibility")):
         raise Held("recap_lineup_eligibility_changed")
     if expected != payload.get("claims"):
@@ -209,6 +255,7 @@ def require_approved_script(payload, saved, attempts):
     import json
     from app.services.generation.store import Held
     from sleeper_dynasty.engine.recap_video_claims import validate_script
+    from sleeper_dynasty.engine.recap_review_findings import review_accepts
     from sleeper_dynasty.llm.recap_video_writer import Script, Review
     try:
         script = payload["script"]
@@ -218,7 +265,7 @@ def require_approved_script(payload, saved, attempts):
         narration_chunks(normalized)
         final = Review.model_validate(reviews[-1]).model_dump()
         if (len(attempts) not in (2, 4) or len(reviews) != len(attempts) // 2
-                or not final["approved"] or final["issues"] or not all(final["checks"].values())
+                or not review_accepts(normalized, saved["claims"], final)
                 or set(final["checked_segment_ids"]) != {"opening", "closing", *[s["id"] for s in normalized["segments"]]}
                 or validate_script(normalized, saved["claims"], saved["published_article"])
                 or any(payload.get(k) != saved[k] for k in ("claims", "episode_id", "source_digest", "recap_facts_digest"))

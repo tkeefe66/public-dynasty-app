@@ -6,10 +6,11 @@ from sqlalchemy import select
 
 from app.services.generation.models import ArtifactHead, ContentArtifact, GenerationAudit, GenerationCandidate, GenerationOperation, GenerationOutbox, ProviderAttempt, stamp
 from app.services.generation.store import Held, audit, digest, dump, resolve_policy
-from app.services.recap_video.text_authority import current_source, reviewed_article, text_source_digest
+from app.services.recap_video.text_authority import current_source, period_local, reviewed_article, text_source_digest
 
 log = logging.getLogger(__name__)
 KEY = 'automatic_recap_correction'
+MAX_CORRECTIONS = 3
 EXTRA_CALLS = 'recap_correction_extra_calls_approved'
 
 
@@ -134,7 +135,17 @@ async def allowance(db, subject, root_id, *, current_job=None):
                 and proof.get('additional_calls') == 2):
             ceiling += 2
             keys.add(key)
-    return max(0, ceiling - len(attempts))
+    remaining = max(0, ceiling - len(attempts))
+    # Where the owner has dropped approvals for this season's recaps, a recap
+    # whose own week was corrected may be rewritten a few times under the
+    # ordinary per-job limit. Every spending limit still applies to each request.
+    from app.services.generation.planner import history_allowed
+    corrections = [job for job in jobs if job.id != current_job and job.calls and KEY in json.loads(job.payload_json)]
+    if len(corrections) < MAX_CORRECTIONS and await history_allowed(
+            db, root.series_id, 'analyst', json.loads(root.payload_json)):
+        own = sum(job.calls for job in jobs if job.id == current_job)
+        remaining = max(remaining, policy['policy']['features']['analyst']['max_calls'] - own)
+    return remaining
 
 
 async def require_correction(db, episode, payload):
@@ -166,7 +177,7 @@ async def require_correction(db, episode, payload):
                 or job.expected_artifact != base.id
                 or json.loads(job.payload_json) != {k: v for k, v in payload.items() if k != '_validation'}):
             raise Held('recap_correction_head_changed')
-    if episode.hold.startswith('recap_dependency'):
+    if episode.hold.startswith('recap_dependency') and not period_local(payload['edition']):
         raise Held('recap_correction_history_unproven')
     return episode
 
@@ -198,7 +209,7 @@ async def collect_correction(db, episode):
         public = await edition_row(db, episode.league_id, episode.season, episode.week)
         if public and not await automatic_withdrawal(db, public):
             raise Held('recap_correction_explicit_withdrawal')
-        if episode.hold.startswith('recap_dependency'):
+        if episode.hold.startswith('recap_dependency') and not period_local(old):
             raise Held('recap_correction_history_unproven')
         reason = await _authority_reason(db, EpisodeKey(episode.series_id, episode.season, episode.period_id),
                                         episode.league_id, automatic=True)

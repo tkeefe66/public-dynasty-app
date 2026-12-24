@@ -17,6 +17,10 @@ import httpx
 
 log = logging.getLogger(__name__)
 
+# Draft picks carry no Sleeper id, so they are returned under this prefix plus
+# their published name ("pick:2027 1st"). Callers that want players skip them.
+PICK_PREFIX = "pick:"
+
 _FC_URL = "https://api.fantasycalc.com/values/current"
 
 
@@ -32,6 +36,7 @@ async def fetch_fantasycalc_values(
 
     Returns:
         Dict mapping sleeper_player_id -> {"superflex": int, "one_qb": int}.
+        Dynasty draft picks, where listed, are keyed ``PICK_PREFIX`` + name.
         Missing format values are absent (not None). Empty dict on network
         failure — graceful degradation matching the KTC fetcher.
 
@@ -68,6 +73,8 @@ async def fetch_fantasycalc_values(
                 player = entry.get("player") or {}
                 sleeper_id = player.get("sleeperId")
                 value = entry.get("value")
+                if player.get("position") == "PICK" and player.get("name"):
+                    sleeper_id = PICK_PREFIX + str(player["name"])
                 if not sleeper_id or value is None:
                     continue
                 bucket = out.setdefault(str(sleeper_id), {})
@@ -75,5 +82,6 @@ async def fetch_fantasycalc_values(
                     bucket[format_key] = int(value)
                 except (TypeError, ValueError):
                     continue
-    log.info("FantasyCalc returned %d players", len(out))
+    picks = sum(k.startswith(PICK_PREFIX) for k in out)
+    log.info("FantasyCalc returned %d players and %d draft picks", len(out) - picks, picks)
     return out

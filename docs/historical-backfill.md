@@ -159,6 +159,10 @@ make missing assets usable. No production writes occur during preparation.
 The API and shared notice label successful output **Provisional**, list included
 years and excluded reasons, and disclose incomplete history and comparability
 limits. A missing or changed coverage manifest makes the rating unavailable.
+The season being played is the one exception for changed *games*: its scores move
+every week, so Current and All ratings accept a new source when membership and
+league history are exactly as reviewed and every finished included season still
+reproduces the provider's records and has a decided title.
 That requirement survives repeated refreshes and identity corrections. Restoring
 complete history requires explicit revalidation of all years and assets plus a
 reviewed replacement of the coverage requirement; deleting the file is not a

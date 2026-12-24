@@ -299,7 +299,7 @@ def test_archive_endpoint_exists_and_is_league_scoped(client):
     # Mutation: omit the route or accidentally use a global archive.
     response = client.get("/api/league/123/analyst")
     assert response.status_code == 200
-    assert response.json() == {"editions": []}
+    assert response.json() == {"editions": [], "pending": []}
 
 
 @pytest.mark.asyncio

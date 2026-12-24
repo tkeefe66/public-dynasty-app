@@ -16,7 +16,8 @@ from datetime import datetime
 
 import httpx
 
-from sleeper_dynasty.api.nfl_schedule import ESPN_HEADERS, NFL_TEAMS, _SCOREBOARD
+from sleeper_dynasty.api.nfl_schedule import (NFL_TEAMS, _SCOREBOARD, EspnPaused,
+                                              espn_get, espn_paused)
 
 log = logging.getLogger(__name__)
 SCHEDULE_URL = "https://raw.githubusercontent.com/nflverse/nfldata/refs/heads/master/data/games.csv"
@@ -96,18 +97,19 @@ def qualify_inventory(source: bytes, secondary: list[bytes], season: int) -> dic
 
 
 async def fetch_inventory(season: int) -> dict:
+    if espn_paused():
+        # Nothing can be qualified without the second source: do not download
+        # the first one just to find that out.
+        raise EspnPaused("ESPN refused this server less than an hour ago")
     log.info("Qualifying NFL season inventory season=%s", season)
+    primary, _ = await _schedule_csv()
     async with httpx.AsyncClient(timeout=30.0) as client:
-        primary = await client.get(SCHEDULE_URL)
-        primary.raise_for_status()
         secondary = []
         # A calendar-year query alone silently omits January regular-season games.
         for year in (season, season + 1):
-            response = await client.get(_SCOREBOARD, params={"dates": year, "limit": 1000},
-                                        headers=ESPN_HEADERS)
-            response.raise_for_status()
+            response = await espn_get(client, {"dates": year, "limit": 1000})
             secondary.append(response.content)
-    return qualify_inventory(primary.content, secondary, season)
+    return qualify_inventory(primary, secondary, season)
 
 
 # --- When the second source is unreachable -------------------------------
@@ -168,8 +170,10 @@ async def week_evidence(primary, season: int, week: int, inventory: dict | None)
     except httpx.HTTPError as exc:
         if not inventory:
             raise
-        log.warning("NFL scoreboard unreachable season=%s week=%s (%s); using nflverse results",
-                    season, week, type(exc).__name__)
+        # A refusal is reported once, where it happens; repeats stay quiet.
+        log.log(logging.DEBUG if isinstance(exc, EspnPaused) or espn_paused() else logging.WARNING,
+                "NFL scoreboard unreachable season=%s week=%s (%s); using nflverse results",
+                season, week, type(exc).__name__)
         body, stamp = await _schedule_csv()
         return {**results_evidence(body, season, week, inventory["games"], time.time()),
                 "provider_timestamp": stamp}

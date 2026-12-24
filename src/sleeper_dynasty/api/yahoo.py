@@ -477,7 +477,8 @@ class YahooAdapter:
                     raise YahooDataError(
                         "Yahoo request timed out or could not connect; retry later."
                     ) from exc
-                log.info("Yahoo read %s HTTP %s", path, response.status_code)
+                log.log(logging.DEBUG if response.status_code == 200 else logging.WARNING,
+                        "Yahoo read %s HTTP %s", path[:200], response.status_code)
                 if response.status_code == 403:
                     raise YahooPermissionError(
                         "Yahoo refused access; reconnect and check league permissions."

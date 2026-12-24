@@ -323,3 +323,76 @@ async def test_managed_writer_checkpoint_to_durable_private_script(maker, tmp_pa
         allocations = list((await db.scalars(select(RecapBudgetAllocation))).all())
         assert all(a.outstanding_microusd == 0 for a in allocations if a.key != 'narration-envelope')
         assert next(a for a in allocations if a.key == 'narration-envelope').outstanding_microusd == 6000 * 7
+
+
+@pytest.mark.parametrize("evidence,accepted", [
+    ("Eight starters reached ten. Claim is correct \u2014 removing this issue.", True),
+    ("Seven starters reached ten, not eight. This is a factual error.", False),
+    ("", False)])
+def test_saved_script_is_approved_by_the_same_rule_the_writer_used(evidence, accepted):
+    # Mutation: the writer returns a script whose review rows were all withdrawn
+    # and the save step refuses it, which loses every call already paid for.
+    from types import SimpleNamespace
+    from app.services.recap_video.contracts import require_approved_script
+    from sleeper_dynasty.engine.recap_video_claims import compile_claims
+    from tests.test_recap_readiness import snapshot
+    from app.services.recap_video.periods import build_participants
+    source = snapshot()
+    source.update(build_participants(source["participants"], source["scores"], source["bracket"], source))
+    claims = compile_claims({**source, "player_metadata": {"available": False}})
+    saved = {"claims": claims, "published_article": {"digest": "d"}, "episode_id": "e", "source_digest": "s",
+             "recap_facts_digest": "f"}
+    payload = approved_payload(saved)
+    verdict = payload["script"]["reviews"][0]
+    verdict["approved"] = False
+    if evidence:
+        verdict["issues"] = [{"code": "FACT", "segment_id": payload["script"]["segments"][0]["id"],
+                              "quote": "eight starters", "evidence": evidence}]
+    draft = {k: v for k, v in payload["script"].items() if k != "reviews"}
+    attempts = [SimpleNamespace(receipt_json=json.dumps({"body": json.dumps({"stop_reason": "tool_use",
+        "content": [{"type": "tool_use", "name": name, "input": value}]})}))
+        for name, value in (("submit_script", draft), ("review_script", verdict))]
+    if accepted:
+        require_approved_script(payload, saved, attempts)
+    else:
+        with pytest.raises(Held, match="recap_script_unapproved"):
+            require_approved_script(payload, saved, attempts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lineup_lines", [True, False])
+async def test_a_corrected_bench_score_stops_only_a_script_that_quotes_lineups(
+        maker, tmp_path, monkeypatch, lineup_lines):
+    # Mutation: drop the bench comparison (a script says a benched player would
+    # have added a score that has since been corrected), or apply it to every script.
+    from sleeper_dynasty.cache import FileCache
+    from app.services.recap_video.contracts import prepare_script, require_script_inputs
+    ident, _ = await seed(maker, tmp_path, monkeypatch)
+    FileCache(tmp_path / "scoring").write("players.json", {p: {"full_name": p, "fantasy_positions": [slot]}
+        for p, slot in (("p1", "QB"), ("p2", "RB"), ("p3", "RB"))})
+
+    async def observed(db, bench):
+        episode = await db.get(RecapEpisode, ident)
+        row = await db.get(RecapObservation, episode.latest_observation_id)
+        source = json.loads(row.snapshot_json)
+        if lineup_lines:
+            source["lineup_eligibility"] = {"4": {str(i): {"source_id": f"archived:{i}", "reserve": [], "taxi": [],
+                "eligible_player_ids": ["p1", "p2", "p3"]} for i in (1, 2)}}
+        source["scores"]["4"][0]["players_points"]["p3"] = bench
+        new = RecapObservation(id="bench-" + bench, episode_id=ident, observed_at=episode.observed_at + 1,
+            snapshot_json=dump(source), snapshot_digest=digest(source), facts_digest=row.facts_digest, decision="ready")
+        db.add(new)
+        await db.flush()
+        episode.latest_observation_id, episode.source_digest = new.id, new.snapshot_digest
+
+    async with maker.begin() as db:
+        await observed(db, "20.00")
+        saved = await prepare_script(db, ident, cache_dir=tmp_path)
+        assert any(c["kind"] == "substitution" for c in saved["claims"]["claims"]) is lineup_lines
+        await observed(db, "21.00")
+        check = require_script_inputs(db, "series", "synthetic", saved, cache_dir=tmp_path)
+        if lineup_lines:
+            with pytest.raises(Held, match="recap_source_changed"):
+                await check
+        else:
+            await check

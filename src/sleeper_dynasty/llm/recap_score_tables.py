@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation
 
+BELOW = (5, 10, 15, 20)
 THRESHOLDS = (10, 15, 20, 25, 30, 40)
 
 
@@ -71,7 +72,7 @@ def _margins(packet: dict) -> list[dict]:
             for r in sorted(rows, key=lambda r: -r["_n"])]
 
 
-def _starters(packet: dict) -> dict:
+def _starters(packet: dict, below: bool = False) -> dict:
     """Per NFL week: every team's starters, already sorted and counted."""
     source = packet.get("source_snapshot") or {}
     names = {p.get("roster_id"): p.get("owner_name") or p.get("owner_id")
@@ -96,6 +97,8 @@ def _starters(packet: dict) -> dict:
                 "starters_at_or_above": {str(t): sum(1 for number, _ in scores if number >= t) for t in THRESHOLDS},
                 "starters_at_zero": sum(1 for number, _ in scores if number == 0),
                 "_top": scores[0][0] if scores else None})
+            if below:
+                teams[-1]["starters_below"] = {str(t): sum(1 for number, _ in scores if number < t) for t in BELOW}
         if not everyone:
             continue
         values = [number for number, _, _ in everyone]
@@ -112,7 +115,8 @@ def _starters(packet: dict) -> dict:
     return weeks
 
 
-def score_tables(packet: dict) -> dict:
+def score_tables(packet: dict, *, below: bool = False) -> dict:
+    """`below` adds counts under a threshold; saved requests replay without it."""
     teams = _teams(packet)
     return {
         "computed_by": "application",
@@ -121,5 +125,5 @@ def score_tables(packet: dict) -> dict:
         "matchup_margins_largest_first": _margins(packet),
         "blowouts": sum(1 for m in packet.get("matchups") or [] if m.get("blowout") is True),
         "nailbiters": sum(1 for m in packet.get("matchups") or [] if m.get("nailbiter") is True),
-        "starters_by_nfl_week": _starters(packet),
+        "starters_by_nfl_week": _starters(packet, below),
     }

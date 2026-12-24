@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from sleeper_dynasty.api.fantasycalc import fetch_fantasycalc_values
+from sleeper_dynasty.api.fantasycalc import PICK_PREFIX, fetch_fantasycalc_values
 from sleeper_dynasty.api.ktc import (
     build_pick_value_table,
     build_pick_value_table_tiered,
@@ -24,6 +24,10 @@ from sleeper_dynasty.models.scoring import ThresholdBonus
 from sleeper_dynasty.util.name_match import normalize_player_name
 
 log = logging.getLogger(__name__)
+
+# How long a saved price board may stand in for one that cannot be read today.
+# Past this it says more about last month than about today's market.
+_SAVED_BOARD_DAYS = 14
 
 _NFL_STATS_TTL_HISTORICAL = 10 ** 9  # completed weeks never change
 _NFL_REGULAR_WEEKS = 18  # NFL regular season; pre-2021 weeks 18 just fetch empty
@@ -273,17 +277,26 @@ async def pull_supporting_data(
             ktc_values = await fetch_ktc_values()
         except Exception as e:
             log.warning("KTC unavailable: %s", e)
-            warnings.append("KTC values unavailable")
+            warnings.append("Player prices unavailable")
             ktc_values = {}
-
-    # Draft-pick values live in the raw, name-keyed KTC blob and would be
-    # dropped by the player_id matching below. Capture them first.
-    pick_value_table = build_pick_value_table(ktc_values)
-    pick_value_table_tiered = build_pick_value_table_tiered(ktc_values)
 
     if snapshot_store is not None and ktc_values:
         from datetime import date
         snapshot_store.capture(ktc_values, date.today())
+
+    if not redraft and not ktc_values:
+        # The board could not be read. Use the last one saved, whole, while it
+        # is recent; otherwise price everything, picks included, from the
+        # second source. Never a few prices from one and the rest from the
+        # other. Nothing here is written to the dated history.
+        from datetime import date
+        saved = snapshot_store.latest(date.today(), _SAVED_BOARD_DAYS) if snapshot_store else None
+        if saved:
+            ktc_values, saved_on = saved
+            log.warning("Trade Value prices: using the saved board of %s (%d entries)",
+                        saved_on, len(ktc_values))
+            warnings.append(
+                f"Today's price list could not be read. Values are from {saved_on:%B} {saved_on.day}")
 
     try:
         fc_values = await fetch_fantasycalc_values(dynasty=not redraft)
@@ -291,6 +304,27 @@ async def pull_supporting_data(
         log.warning("FantasyCalc unavailable: %s", e)
         warnings.append("FantasyCalc values unavailable")
         fc_values = {}
+
+    # Draft-pick values live in the raw, name-keyed board and would be dropped
+    # by the player_id matching below. Capture them first.
+    fc_picks = {
+        normalize_player_name(name): KTCValue(
+            name=name, normalized_name=normalize_player_name(name), position="PICK",
+            superflex_value=value.get("superflex"), one_qb_value=value.get("one_qb"))
+        for key, value in fc_values.items() if key.startswith(PICK_PREFIX)
+        for name in [key[len(PICK_PREFIX):]]
+    }
+    fc_values = {pid: v for pid, v in fc_values.items() if not pid.startswith(PICK_PREFIX)}
+    whole_fallback = not redraft and not ktc_values
+    pick_source = fc_picks if whole_fallback else ktc_values
+    pick_value_table = build_pick_value_table(pick_source)
+    pick_value_table_tiered = build_pick_value_table_tiered(pick_source)
+    if whole_fallback and fc_values:
+        log.warning("Trade Value prices: no recent board; all %d players and %d draft picks "
+                    "are priced from FantasyCalc", len(fc_values), len(fc_picks))
+        warnings.append(
+            "The usual price list could not be read. Values come from a second source"
+            + ("" if pick_value_table else ", which has no draft pick prices"))
 
     raw_players = players if players is not None else await client.get_players()
     ktc_by_player_id: dict[str, KTCValue] = resolve_ktc_to_player_id(ktc_values, raw_players)
@@ -354,6 +388,8 @@ async def pull_supporting_data(
     winners_bracket_by_league: dict[str, list] = {}
     losers_bracket_by_league: dict[str, list] = {}
     num_playoff_teams_by_league: dict[str, int] = {}
+    # Leagues where each week also counts a result against the league median.
+    median_game_by_league: dict[str, bool] = {}
     postseason_results_by_league = {}
     owners: dict[str, dict[str, Any]] = {}
 
@@ -369,6 +405,8 @@ async def pull_supporting_data(
         winners_bracket_by_league[lg.league_id] = b.get("winners_bracket") or []
         losers_bracket_by_league[lg.league_id] = b.get("losers_bracket") or []
         num_playoff_teams_by_league[lg.league_id] = b.get("num_playoff_teams", 0)
+        median_game_by_league[lg.league_id] = bool(
+            (getattr(lg, "standings_settings", None) or {}).get("league_average_match"))
         if 'postseason_results' in b:
             postseason_results_by_league[lg.league_id] = {
                 int(rid): record for rid, record in b['postseason_results'].items()}
@@ -457,6 +495,7 @@ async def pull_supporting_data(
         "winners_bracket_by_league": winners_bracket_by_league,
         "losers_bracket_by_league": losers_bracket_by_league,
         "num_playoff_teams_by_league": num_playoff_teams_by_league,
+        "median_game_by_league": median_game_by_league,
         "postseason_results_by_league": postseason_results_by_league,
         "player_ages": player_ages,
         "nfl_points": nfl_points,

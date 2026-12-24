@@ -87,7 +87,7 @@ async def staged_results(maker, tmp_path, monkeypatch, *, mode="automatic"):
         assert candidate and candidate.hold == ""
         assert json.loads(candidate.payload_json)["facts"] == edition["facts"]
         assert await db.scalar(select(func.count()).select_from(ProviderAttempt)) == 0
-        assert await analyst_archive(YAHOO_ID, db) == {"editions": []}
+        assert await analyst_archive(YAHOO_ID, db) == {"editions": [], "pending": []}
     return fixture, candidate.key, before
 
 
@@ -126,7 +126,7 @@ async def test_yahoo_reviewed_receipts_publish_through_outbox_to_database_archiv
         artifact = await save_artifact(db, job.id, job.generation, validated)
         assert artifact.provenance == "managed" and artifact.revision == 3
         assert (await db.get(GenerationOperation, job.id)).state == "succeeded"
-        assert await analyst_archive(YAHOO_ID, db) == {"editions": []}
+        assert await analyst_archive(YAHOO_ID, db) == {"editions": [], "pending": []}
     await drain(maker, tmp_path)
     await drain(maker, tmp_path)
     async with maker() as db:
@@ -171,7 +171,7 @@ async def test_yahoo_series_manual_mode_stages_facts_but_blocks_admission_and_di
     async with maker() as db:
         assert await db.scalar(select(func.count()).select_from(ProviderAttempt)) == 0
         assert await db.scalar(select(func.count()).select_from(GenerationOutbox)) == 0
-        assert await analyst_archive(YAHOO_ID, db) == {"editions": []}
+        assert await analyst_archive(YAHOO_ID, db) == {"editions": [], "pending": []}
     assert {path: path.read_bytes() for path in before} == before
     assert transport.sends == 0
 
@@ -193,6 +193,6 @@ async def test_yahoo_revoked_grant_cannot_publish_already_reviewed_receipts(make
         assert await db.scalar(select(func.count()).select_from(ContentArtifact)) == 2
         assert await db.scalar(select(func.count()).select_from(GenerationOutbox)) == 0
         assert await db.scalar(select(func.count()).select_from(ProviderAttempt)) == 4
-        assert await analyst_archive(YAHOO_ID, db) == {"editions": []}
+        assert await analyst_archive(YAHOO_ID, db) == {"editions": [], "pending": []}
     assert {path: path.read_bytes() for path in before} == before
     assert transport.sends == 0

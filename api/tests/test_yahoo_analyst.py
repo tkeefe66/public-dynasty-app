@@ -41,7 +41,7 @@ async def test_yahoo_archive_reads_empty_and_saved_editions(maker, tmp_path, mon
     monkeypatch.setattr("app.routes.analyst.get_cache_dir", lambda: tmp_path)
     monkeypatch.setenv("TRADE_GRADER_RECAP_PUBLICATION_MODE", "legacy")
     async with maker() as db:
-        assert await analyst_archive(YAHOO_ID, db) == {"editions": []}
+        assert await analyst_archive(YAHOO_ID, db) == {"editions": [], "pending": []}
         AnalystStore(tmp_path).save(YAHOO_ID, {
             "season": 2026, "week": 1, "league_name": "Yahoo test",
             "generated_at": "2026-09-15T12:00:00+00:00", "model": "reviewed",

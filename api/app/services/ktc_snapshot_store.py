@@ -27,6 +27,14 @@ _SUBDIR = "snapshots"
 _DEFAULT_SOURCE = "dynasty"
 
 
+# A snapshot far smaller than the store's largest was written from a failed
+# price fetch (December 2026: two prices a day, for weeks). Pricing a trade from
+# one values every other player at nothing, so it is treated as absent and may
+# be overwritten. Size is compared, not content: a dated board barely changes
+# size from day to day, and this is asked for every trade date.
+_MIN_RELATIVE_SIZE = 0.25
+
+
 class KtcSnapshotStore:
     def __init__(self, cache_dir: Path, source: str = _DEFAULT_SOURCE):
         sub = _SUBDIR if source == _DEFAULT_SOURCE else f"{_SUBDIR}-{source}"
@@ -38,11 +46,14 @@ class KtcSnapshotStore:
         return self.dir / f"ktc_{d.isoformat()}.json"
 
     def capture(self, ktc_values: dict[str, KTCValue], today: date) -> bool:
-        """Write today's snapshot if absent and non-empty. Returns True if written."""
+        """Write today's snapshot if absent (or a stub) and non-empty.
+
+        Returns True if written.
+        """
         if not ktc_values:
             return False
         path = self._path(today)
-        if path.exists():
+        if path.exists() and today in self.list_dates():
             return False
         write_json_atomic(path, [v.to_dict() for v in ktc_values.values()])
         return True
@@ -58,13 +69,27 @@ class KtcSnapshotStore:
             return None
 
     def list_dates(self) -> list[date]:
-        out: list[date] = []
+        """Dates with a usable snapshot; stubs from failed fetches are skipped."""
+        sizes: dict[date, int] = {}
         for p in self.dir.glob("ktc_*.json"):
             try:
-                out.append(date.fromisoformat(p.stem[len("ktc_"):]))
-            except ValueError:
+                sizes[date.fromisoformat(p.stem[len("ktc_"):])] = p.stat().st_size
+            except (ValueError, OSError):
                 continue
-        return sorted(out)
+        floor = max(sizes.values(), default=0) * _MIN_RELATIVE_SIZE
+        return sorted(d for d, size in sizes.items() if size >= floor)
+
+    def latest(
+        self, today: date, max_age_days: int
+    ) -> tuple[dict[str, KTCValue], date] | None:
+        """The newest usable snapshot no older than ``max_age_days``."""
+        for d in reversed(self.list_dates()):
+            if (today - d).days > max_age_days:
+                return None
+            snap = self._load(self._path(d)) if d <= today else None
+            if snap:
+                return snap, d
+        return None
 
     def value_extremes(self) -> dict[str, tuple[float, float]]:
         """Min/max superflex value per normalized name across ALL snapshots.

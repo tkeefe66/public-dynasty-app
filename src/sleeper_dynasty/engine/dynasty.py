@@ -165,7 +165,7 @@ def analyze_age_profile(
 
     overall_avg_age = sum(all_ages) / len(all_ages) if all_ages else 0.0
 
-    logger.info(
+    logger.debug(
         "Age profile: overall avg %.1f, %d aging risks, %d core young",
         overall_avg_age,
         len(aging_risks),
@@ -276,7 +276,7 @@ def analyze_draft_capital(
     else:
         status = "neutral"
 
-    logger.info(
+    logger.debug(
         "Draft capital for roster %d: %d total picks, net %+.0f vs avg (%s)",
         roster_id,
         total_picks,
@@ -416,7 +416,7 @@ def assess_draft_needs(
     urgency_order = {"immediate": 0, "developing": 1}
     needs.sort(key=lambda n: urgency_order.get(n.urgency, 2))
 
-    logger.info("Identified %d draft needs", len(needs))
+    logger.debug("Identified %d draft needs", len(needs))
     return needs
 
 
@@ -452,7 +452,7 @@ def build_dynasty_outlook(
     Returns:
         DynastyOutlook for the roster.
     """
-    logger.info("Building dynasty outlook for roster %d", roster.roster_id)
+    logger.debug("Building dynasty outlook for roster %d", roster.roster_id)
 
     age_profile = analyze_age_profile(roster_players)
 
@@ -470,7 +470,7 @@ def build_dynasty_outlook(
         total_rosters=total_rosters,
     )
 
-    logger.info(
+    logger.debug(
         "Dynasty outlook for roster %d: %d needs, capital %s",
         roster.roster_id, len(draft_needs), draft_capital.status,
     )

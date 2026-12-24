@@ -82,6 +82,19 @@ def test_older_saved_versions_keep_their_exact_prompt_and_evidence():
     assert "score_tables" not in old
     assert "score_tables" in recap_writer._claim_evidence(packet, "recap-owner-evidence-v6")
     v5 = recap_writer.RecapWriter(grounding_version="recap-owner-evidence-v5")._grounding_prompt
-    v6 = recap_writer.RecapWriter()._grounding_prompt
+    v6 = recap_writer.RecapWriter(grounding_version="recap-owner-evidence-v6")._grounding_prompt
     assert recap_writer.COUNTING_GUIDANCE not in v5 and v5.endswith(recap_writer.EDITORIAL_GUIDANCE)
     assert v6 == v5.replace("recap-owner-evidence-v5", "recap-owner-evidence-v6", 1) + recap_writer.COUNTING_GUIDANCE
+    v7 = recap_writer.RecapWriter()._grounding_prompt
+    assert v7 == v6.replace("recap-owner-evidence-v6", "recap-owner-evidence-v7", 1) + recap_writer.COMPARISON_GUIDANCE
+
+
+def test_counts_below_a_score_exist_only_for_new_requests():
+    # Mutation: add the new column for every version and break replay of saved requests.
+    packet = {"matchups": [], "source_snapshot": {
+        "participants": [{"roster_id": 1, "owner_name": "Drama"}],
+        "scores": {"5": [{"roster_id": 1, "starters": ["a", "b", "c", "0"],
+                          "players_points": {"a": "4.9", "b": "5", "c": "10.1"}}]}}}
+    team = score_tables(packet, below=True)["starters_by_nfl_week"]["5"]["teams"][0]
+    assert team["starters_below"] == {"5": 2, "10": 3, "15": 4, "20": 4}
+    assert "starters_below" not in score_tables(packet)["starters_by_nfl_week"]["5"]["teams"][0]

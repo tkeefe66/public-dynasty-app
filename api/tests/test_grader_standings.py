@@ -86,3 +86,26 @@ def test_snapshot_standings_mismatch_does_not_raise(tmp_path):
     )
     store = StandingsSnapshotStore(cache_dir=tmp_path)
     assert set(store.read("LG")) == {"2024-01", "2024-02"}
+
+
+def test_snapshot_standings_counts_the_median_game(tmp_path, caplog):
+    # Sleeper's record is 4-0 and 0-4: one matchup and one median result a week.
+    supporting = {**_supporting_single_league(), "median_game_by_league": {"LG": True}}
+    with caplog.at_level("WARNING"):
+        GraderService()._snapshot_standings(
+            supporting=supporting, current_league_id="LG", cache_dir=tmp_path,
+            current_rosters=[_roster(1, "ua", wins=4, losses=0, pf=220.0),
+                             _roster(2, "ub", wins=0, losses=4, pf=170.0)])
+    assert "mismatch" not in caplog.text
+    rows = {r["owner_id"]: r for r in StandingsSnapshotStore(cache_dir=tmp_path).read("LG")["2024-02"]}
+    assert (rows["ua"]["wins"], rows["ub"]["losses"]) == (4, 4)
+
+
+def test_rating_signals_count_the_median_game_without_a_provider_record():
+    from app.services.rating_signals import compute_rating_signals
+
+    supporting = {**_supporting_single_league(), "median_game_by_league": {"LG": True},
+                  "owners": {"ua": {}, "ub": {}}}
+    *_, records = compute_rating_signals(supporting, {})
+    assert records["2024"]["ua"]["wins"] == 4
+    assert records["2024"]["ua"]["weeks_played"] == 2

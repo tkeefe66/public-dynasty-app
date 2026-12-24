@@ -664,6 +664,11 @@ class GraderService:
                 nfl_points=supporting.get("nfl_points") or {},
             )
             grades[rt.trade.transaction_id] = _to_dict(g)
+        _traded = {pid for rt in resolved for side in rt.sides.values() for a in side.received
+                   if (pid := getattr(a, "player_id", None) or getattr(a, "drafted_player_id", None))}
+        _unpriced = _traded - set(supporting["ktc_by_player_id"])
+        log.info("trade prices league=%s: %d of %d traded players have no current value and count as 0",
+                 current_league_id, len(_unpriced), len(_traded))
 
         if snapshot_store is not None:
             at_trade = compute_at_trade(resolved, raw_players, snapshot_store)
@@ -2219,7 +2224,7 @@ class GraderService:
         When ``current_rosters`` (Sleeper's authoritative ``Roster`` records for the
         current league) are supplied, the current league's latest reconstructed week
         is validated against them and any deltas are logged (never raised) — a safety
-        net for leagues whose standings need extra handling (median/division scoring).
+        net for leagues whose standings need extra handling.
         """
         if cache_dir is None:
             return
@@ -2235,6 +2240,7 @@ class GraderService:
             r2u_by_league = supporting.get("roster_to_user_by_league") or {}
             season_by_league = supporting.get("league_season_by_id") or {}
             pws_by_league = supporting.get("playoff_week_start_by_league") or {}
+            median_by_league = supporting.get("median_game_by_league") or {}
 
             merged: dict[str, list[dict]] = {}
             current_league_rows_by_key: dict[str, list] = {}
@@ -2245,6 +2251,7 @@ class GraderService:
                     season=int(season),
                     playoff_week_start=int(pws_by_league.get(league_id, 15)),
                     roster_to_user=r2u_by_league.get(league_id, {}),
+                    median_game=bool(median_by_league.get(league_id)),
                 )
                 for week_key, rows in hist.items():
                     merged[week_key] = [asdict(r) for r in rows]
