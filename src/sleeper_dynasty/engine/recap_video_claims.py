@@ -142,7 +142,7 @@ def compile_claims(snapshot: dict) -> dict:
         totals, operands = [], []
         for rid in rosters:
             pieces = []
-            for week in snapshot["nfl_weeks"]:
+            for week in pair.get("nfl_weeks") or snapshot["nfl_weeks"]:
                 rows = [r for r in snapshot["scores"][str(week)] if r["roster_id"] == rid]
                 if len(rows) != 1:
                     raise ValueError("Score inventory incomplete")
@@ -163,7 +163,8 @@ def compile_claims(snapshot: dict) -> dict:
             "owner_ids": [owners[r] for r in rosters], "matchup_ids": [mid], "values": values,
             "winner_id": owners[winner] if winner is not None else None,
             "result": "tiebreak_win" if pair.get("result") == "tiebreak_win" else "tie" if winner is None else "win",
-            "operands": operands, "source_ids": [o["source_id"] for o in operands] + [mid]})
+            "operands": operands, "source_ids": [o["source_id"] for o in operands] + [mid],
+            **({"nfl_weeks": pair["nfl_weeks"]} if pair.get("nfl_weeks") else {})})
         matchups.append(mid)
     for p in participants:
         if p["roster_id"] in paired:

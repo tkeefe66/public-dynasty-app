@@ -10,7 +10,13 @@ from decimal import Decimal
 
 def require_starter_claims(text, facts):
     source = facts.to_dict().get('source_snapshot') or {}
-    rows = source.get('scores', {}).get(str(source.get('week')), [])
+    # A round may cover two NFL weeks: a claim is wrong only if no week supports it.
+    weeks = {}
+    for week in (source.get('scores') or {}).values() if len(source.get('scores') or {}) > 1 else [
+            source.get('scores', {}).get(str(source.get('week')), [])]:
+        for row in week:
+            weeks.setdefault(row['roster_id'], []).append(row)
+    rows = [found[-1] for found in weeks.values()]
     names = {p['roster_id']: p.get('owner_name') for p in source.get('participants', [])}
     words = dict(zip(('zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten'), range(11)))
     normalized = text.replace('**', '').replace('__', '').replace('’', "'").lower()
@@ -21,9 +27,11 @@ def require_starter_claims(text, facts):
             r'(?<!\w)' + re.escape(names[row['roster_id']].lower()) + r"(?:'s)?(?!\w)", paragraph)]
         if len(owners) != 1:
             continue  # Ambiguous ownership remains the full reviewer's responsibility.
-        row = owners[0]
-        started = [Decimal(str(row['players_points'][pid])) for pid in row['starters'] if pid != '0']
-        benched = {Decimal(str(value)) for pid, value in row['players_points'].items() if pid not in row['starters']}
+        played = weeks[owners[0]['roster_id']]
+        lineups = [[Decimal(str(row['players_points'][pid])) for pid in row['starters'] if pid != '0'] for row in played]
+        started = [value for lineup in lineups for value in lineup]
+        benched = {Decimal(str(value)) for row in played for pid, value in row['players_points'].items()
+                   if pid not in row['starters']}
         # Bench-only numbers in a starting-lineup paragraph cannot contribute.
         # A mixed-role paragraph needs explicit sentence-local role attribution.
         for sentence in re.split(r'[.!?](?!\d)\s+', paragraph):
@@ -37,6 +45,8 @@ def require_starter_claims(text, facts):
                 r'(?:cracked |scored )?(above|over|at least)?\s*(\d+(?:\.\d+)?)\+? points', paragraph):
             expected = int(count) if count.isdigit() else words[count]
             cutoff = Decimal(threshold)
-            actual = sum(value > cutoff if relation in ('above', 'over') else value >= cutoff for value in started)
-            if actual != expected:
+            counts = [sum(value > cutoff if relation in ('above', 'over') else value >= cutoff for value in lineup)
+                      for lineup in lineups]
+            actual = ' or '.join(map(str, counts))
+            if expected not in (*counts, sum(counts)):
                 raise ValueError(f'Analyst starter count {expected} conflicts with verified count {actual}; refusing publication')

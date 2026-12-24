@@ -78,6 +78,7 @@ def _starters(packet: dict, below: bool = False) -> dict:
     names = {p.get("roster_id"): p.get("owner_name") or p.get("owner_id")
              for p in source.get("participants") or []}
     weeks = {}
+    period = {str(w) for w in source.get("nfl_weeks") or []}
     for week, rows in (source.get("scores") or {}).items():
         teams, everyone = [], []
         for row in rows or []:
@@ -106,6 +107,13 @@ def _starters(packet: dict, below: bool = False) -> dict:
             top = team.pop("_top")
             team["top_starter_rank_in_league"] = _rank(top, values) if top is not None else None
         leaders = sorted(everyone, key=lambda e: -e[0])[:10]
+        if period and str(week) not in period:
+            # The first half of a two-week toilet bowl game. Only its teams are
+            # here, so nothing in it can be ranked against the league.
+            for team in teams:
+                team.pop("top_starter_rank_in_league")
+            weeks[str(week)] = {"only_teams_whose_game_began_this_week": True, "teams": teams}
+            continue
         weeks[str(week)] = {
             "highest_individual_starters": [
                 {"rank": _rank(number, values), "team": owner, "player_id": player, "points": str(number)}
@@ -117,6 +125,10 @@ def _starters(packet: dict, below: bool = False) -> dict:
 
 def score_tables(packet: dict, *, below: bool = False) -> dict:
     """`below` adds counts under a threshold; saved requests replay without it."""
+    # A game played over other weeks than the rest has a total on another scale.
+    apart = [m for m in packet.get("matchups") or [] if m.get("nfl_weeks")]
+    if apart:
+        packet = {**packet, "matchups": [m for m in packet["matchups"] if not m.get("nfl_weeks")]}
     teams = _teams(packet)
     return {
         "computed_by": "application",
@@ -126,4 +138,6 @@ def score_tables(packet: dict, *, below: bool = False) -> dict:
         "blowouts": sum(1 for m in packet.get("matchups") or [] if m.get("blowout") is True),
         "nailbiters": sum(1 for m in packet.get("matchups") or [] if m.get("nailbiter") is True),
         "starters_by_nfl_week": _starters(packet, below),
+        **({"games_on_other_weeks_not_ranked": [{k: m.get(k) for k in
+            ("winner", "loser", "winner_points", "loser_points", "margin", "nfl_weeks")} for m in apart]} if apart else {}),
     }

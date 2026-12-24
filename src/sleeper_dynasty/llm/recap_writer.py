@@ -116,7 +116,11 @@ listed in score_tables. For "below" or "under" use starters_below, never
 starters_at_or_above. An empty slot is a starter that scored zero.
 Do not say who advances, who is eliminated, who plays whom next, or what a
 bracket position means unless a matchup row or a named bracket entry states it.
-In a matchup row with bracket_note, follow that note.
+In a matchup row with bracket_note or schedule_note, follow that note. Say which
+weeks such a game covered, and never rank its total against the other games.
+games_in_progress lists two-week games that are only half played. Mention each
+one briefly as a halfway score, never as a win, loss, margin of victory or
+elimination, and do not give it a matchup heading.
 Reviewer: compare the two numbers digit by digit before calling a comparison
 wrong. 29.8 is above 29, 35.45 is not below 35, and 22.02 is over 22. "Over",
 "above", "cleared" and "topped" N are true for any score greater than N. A claim

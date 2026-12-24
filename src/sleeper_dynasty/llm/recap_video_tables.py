@@ -34,9 +34,16 @@ def _ordered(values):
 
 def video_tables(claims: dict) -> dict:
     names = {o["id"]: o["name"] for o in claims.get("owners", [])}
-    teams, margins, weeks = [], [], {}
+    teams, margins, weeks, apart = [], [], {}, []
+    results = [c for c in claims["claims"] if c["kind"] == "result"]
+    # A game on other weeks than the rest has a total on another scale.
+    shared = {o["source_id"].split(":")[1] for c in results if not c.get("nfl_weeks") for o in c["operands"]}
     for claim in claims["claims"]:
-        if claim["kind"] == "result":
+        if claim["kind"] == "result" and claim.get("nfl_weeks"):
+            apart.append({"claim_id": claim["id"], "winner": names.get(claim["winner_id"]),
+                "margin": claim["values"]["margin"], "nfl_weeks": claim["nfl_weeks"],
+                "note": "Decided over these NFL weeks. Say so, and never rank it against the other games."})
+        elif claim["kind"] == "result":
             for owner, field in zip(claim["owner_ids"], ("score_a", "score_b")):
                 teams.append({"team": names.get(owner, owner), "points": claim["values"][field],
                     "field": field, "claim_id": claim["id"], "_n": Decimal(claim["values"][field])})
@@ -51,6 +58,8 @@ def video_tables(claims: dict) -> dict:
     totals, gaps = [t["_n"] for t in teams], [m["_n"] for m in margins]
     starters = {}
     for week, rows in sorted(weeks.items()):
+        if apart and shared and week not in shared:
+            continue  # Only the teams of a game that began before this round.
         best = [r["_s"][0][0] for r in rows]
         everyone = [(n, player, r["team"]) for r in rows for n, player in r["_s"]]
         every = [n for n, _, _ in everyone]
@@ -71,4 +80,5 @@ def video_tables(claims: dict) -> dict:
             "rank_lowest_first": 1 + sum(n < t["_n"] for n in totals)} for t in _ordered(teams)],
         "matchup_margins_largest_first": [{k: v for k, v in m.items() if k != "_n"} | {
             "rank_largest_first": _rank(m["_n"], gaps)} for m in sorted(margins, key=lambda m: -m["_n"])],
-        "starters_by_nfl_week": starters}
+        "starters_by_nfl_week": starters,
+        **({"games_on_other_weeks_not_ranked": apart} if apart else {})}

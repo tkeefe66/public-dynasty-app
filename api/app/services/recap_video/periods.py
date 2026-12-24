@@ -61,8 +61,8 @@ def scoring_period(week: int, settings: dict, bracket: dict) -> dict:
         raise ValueError("playoff_format_unsupported")
     rounds = [max((e.get("r", 0) for e in bracket.get(name, [])), default=0) for name in ("winners", "losers")]
     # A two-week final makes the brackets run on different weeks whenever one
-    # has more rounds than the other. The title bracket then sets the calendar;
-    # build_participants leaves out the other bracket's straddling games.
+    # has more rounds than the other. The title bracket then sets the calendar,
+    # and build_participants reports each toilet bowl game where it ends.
     total = rounds[0] if kind == 1 and rounds[0] else max(rounds)
     if not total:
         raise ValueError("playoff_round_timing_unsupported")
@@ -73,7 +73,37 @@ def scoring_period(week: int, settings: dict, bracket: dict) -> dict:
                 raise ValueError("playoff_round_timing_unsupported")
             return {"period_id": f"playoff:{r}", "week": max(weeks), "round": r,
                     "phase": "post", "nfl_weeks": weeks, "round_type": kind}
+    # A toilet bowl with more rounds than the title bracket ends after the
+    # championship. Its last game gets a period of its own, or no recap has it.
+    title_end = weeks[-1]
+    for r in range(total + 1, rounds[1] + 1 if kind == 1 else 0):
+        weeks = [w for w in weeks_for_round(r, start, kind, rounds[1]) if w > title_end]
+        if week in weeks:
+            if max(weeks) > 18:
+                raise ValueError("playoff_round_timing_unsupported")
+            return {"period_id": f"playoff:{r}", "week": max(weeks), "round": r,
+                    "phase": "post", "nfl_weeks": weeks, "round_type": kind}
     raise ValueError("season_finished")
+
+
+def _playoff_start(period: dict) -> int:
+    rules = period.get("rules") or {}
+    start = period.get("playoff_week_start", rules.get("playoff_week_start"))
+    return start if type(start) is int else period["nfl_weeks"][0] - period["round"] + 1
+
+
+def carried_weeks(bracket: dict, period: dict) -> list[int]:
+    """Weeks before this period whose scores decide a game that ends in it."""
+    if period.get("phase") != "post" or period.get("round_type") != 1 or not bracket.get("ok"):
+        return []
+    weeks, found = period["nfl_weeks"], set()
+    for name in ("winners", "losers"):
+        rounds = [e["r"] for e in bracket.get(name) or [] if type(e.get("r")) is int]
+        for r in set(rounds):
+            played = weeks_for_round(r, _playoff_start(period), 1, max(rounds))
+            if played[-1] in weeks:
+                found.update(w for w in played if w < weeks[0])
+    return sorted(found)
 
 
 def _number(value):
@@ -112,7 +142,7 @@ def build_participants(rosters: list, scores: dict, bracket: dict, period: dict)
     Bracket match IDs are namespaced. Unresolved reference slots never become
     invented opponents. Non-playing roster status requires positive evidence.
     """
-    out = {"participants": [], "pairings": [], "scores": deepcopy(scores), "starters": {},
+    out = {"participants": [], "pairings": [], "in_progress": [], "scores": deepcopy(scores), "starters": {},
            "bracket": deepcopy(bracket), "participant_error": ""}
     try:
         ids = [r["roster_id"] for r in rosters]
@@ -139,7 +169,7 @@ def build_participants(rosters: list, scores: dict, bracket: dict, period: dict)
             raise ValueError("roster_positions_unsupported")
         starter_count = sum(p not in BENCH_SLOTS for p in positions)
         phase = period["phase"]
-        statuses, pairs = {}, []
+        statuses, pairs, unfinished = {}, [], []
         if phase == "regular":
             groups = defaultdict(list)
             for row in by_week[weeks[0]].values():
@@ -158,7 +188,7 @@ def build_participants(rosters: list, scores: dict, bracket: dict, period: dict)
             if period.get("round_type") not in (0, 1, 2):
                 raise ValueError("playoff_rules_unknown")
             round_no = period["round"]
-            finished, future, bracketed, straddling = set(), set(), set(), []
+            finished, future, bracketed = set(), set(), set()
             rules = period.get("rules") or {}
             # Sleeper's toilet bowl (playoff_type 0) advances the LOWER score,
             # and its bracket "w" names the team that advances, not the team
@@ -193,16 +223,21 @@ def build_participants(rosters: list, scores: dict, bracket: dict, period: dict)
                     if any(s is not None and s not in ids for s in slots):
                         raise ValueError("bracket_conflict")
                     bracketed.update(s for s in slots if s is not None)
+                    played = weeks
                     if period["round_type"] == 1:
                         # This bracket's own calendar decides which of its rounds
                         # belong to the period; its final is the two-week one.
-                        played = weeks_for_round(r, weeks[0] - round_no + 1, 1, bracket_rounds)
-                        if played != weeks and set(played) & set(weeks):
+                        played = weeks_for_round(r, _playoff_start(period), 1, bracket_rounds)
+                        if played[-1] > weeks[-1] and set(played) & set(weeks):
                             if None in slots or len(set(slots)) != 2:
                                 raise ValueError("round_unresolved")
-                            straddling.append(slots)
+                            unfinished.append({"rosters": slots, "status": "in_progress",
+                                "source_id": f"{name}:{entry['m']}", "nfl_weeks": played,
+                                "weeks_played": [w for w in played if w in weeks],
+                                **({"lower_score_advances": True} if name == "losers" and toilet_bowl else {})})
                             continue
-                        order = 0 if played == weeks else -1 if played[-1] < weeks[0] else 1
+                        # A game is reported once, in the period where it ends.
+                        order = 0 if played[-1] in weeks else -1 if played[-1] < weeks[0] else 1
                     else:
                         order = (r > round_no) - (r < round_no)
                     if order < 0:
@@ -226,11 +261,26 @@ def build_participants(rosters: list, scores: dict, bracket: dict, period: dict)
                             "winner": entry.get("w"), "loser": entry.get("l")}
                         if name == "losers" and toilet_bowl:
                             pair.update(winner=entry.get("l"), loser=entry.get("w"), lower_score_advances=True)
+                        if played != weeks:
+                            pair["nfl_weeks"] = played
                         pairs.append(pair)
-            for slots in straddling:
-                if any(s in statuses for s in slots):
-                    raise ValueError("bracket_conflict")
-                statuses.update(dict.fromkeys(slots, "other_schedule"))
+            started = [s for game in unfinished for s in game["rosters"]]
+            # A team can finish one toilet bowl game and start the next inside
+            # the same two-week title final. A title team can do neither.
+            if len(started) != len(set(started)) or any(statuses.get(s, "consolation") != "consolation" for s in started):
+                raise ValueError("bracket_conflict")
+            for rid in started:
+                statuses.setdefault(rid, "other_schedule")
+            carried = {w: {rid for p in pairs for rid in p["rosters"] if w in p.get("nfl_weeks", weeks)}
+                       for w in carried_weeks(bracket, period)}
+            for w, needed in carried.items():
+                rows = [r for r in scores.get(str(w)) or [] if r["roster_id"] in needed]
+                if {r["roster_id"] for r in rows} != needed or len(rows) != len(needed):
+                    raise ValueError("round_incomplete")
+                by_week[w] = {r["roster_id"]: r for r in rows}
+            if period["round_type"] == 1:
+                # Everyone else's score from an earlier week is another recap's.
+                out["scores"] = {str(w): deepcopy(list(rows.values())) for w, rows in sorted(by_week.items())}
             for rid in ids:
                 if rid not in statuses:
                     idle = all(by_week[w][rid].get("matchup_id") is None for w in weeks)
@@ -245,22 +295,20 @@ def build_participants(rosters: list, scores: dict, bracket: dict, period: dict)
                     raise ValueError("pairing_conflict")
         # Every raw competitive pairing must be exactly one supported pair;
         # matching IDs within a pair alone misses IDs shared by extra owners.
-        elsewhere = {rid for rid, status in statuses.items() if status == "other_schedule"}
-        for w in weeks:
+        for w in by_week:
             groups = defaultdict(set)
             for row in by_week[w].values():
                 if row.get("matchup_id") is not None:
                     groups[row["matchup_id"]].add(row["roster_id"])
-            # A game that straddles this period is left out whole; one side of it
-            # paired with anybody else still conflicts.
-            if ({frozenset(g) for g in groups.values() if not (len(g) == 2 and g <= elsewhere)}
-                    != {frozenset(p["rosters"]) for p in pairs}):
+            playing = {frozenset(p["rosters"]) for p in [*pairs, *unfinished]
+                       if w in p.get("weeks_played", p.get("nfl_weeks", weeks))}
+            if {frozenset(g) for g in groups.values()} != playing:
                 raise ValueError("pairing_conflict")
-        for pair in pairs:
+        for pair in [*pairs, *unfinished]:
             totals = []
             for rid in pair["rosters"]:
                 total = Decimal(0)
-                for w in weeks:
+                for w in pair.get("weeks_played", pair.get("nfl_weeks", weeks)):
                     row = by_week[w][rid]
                     other = next(i for i in pair["rosters"] if i != rid)
                     if row.get("matchup_id") is None or row.get("matchup_id") != by_week[w][other].get("matchup_id"):
@@ -279,6 +327,9 @@ def build_participants(rosters: list, scores: dict, bracket: dict, period: dict)
                     original = _number(row["points"])
                     total += _number(row["custom_points"]) if row.get("custom_points") is not None else original
                 totals.append(total)
+            if pair["status"] == "in_progress":
+                pair["scores"] = [str(n) for n in totals]
+                continue
             pair.update(scope="round" if phase == "post" else "week", scores=[str(n) for n in totals],
                         result="tie" if totals[0] == totals[1] else "win")
             if phase == "post":
@@ -296,7 +347,7 @@ def build_participants(rosters: list, scores: dict, bracket: dict, period: dict)
             else:
                 pair["winner"] = None if totals[0] == totals[1] else pair["rosters"][0 if totals[0] > totals[1] else 1]
         out["participants"] = [{**deepcopy(r), "status": statuses[r["roster_id"]]} for r in rosters]
-        out["pairings"] = pairs
+        out["pairings"], out["in_progress"] = pairs, unfinished
     except (ValueError, TypeError, KeyError, InvalidOperation) as exc:
         out["participant_error"] = str(exc) if isinstance(exc, ValueError) else "participant_incomplete"
     return out

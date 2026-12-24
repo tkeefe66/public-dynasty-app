@@ -15,7 +15,7 @@ from app.services.generation.recap_models import RecapEpisode, RecapObservation,
 from app.services.generation.store import digest, dump, lock_control
 from app.services.name_override_store import NameOverrideStore
 from app.services.recap_video.contracts import EpisodeKey
-from app.services.recap_video.periods import build_participants, period_release, scoring_period
+from app.services.recap_video.periods import carried_weeks, build_participants, period_release, scoring_period
 from app.services.recap_video import readiness
 from sleeper_dynasty.api.nfl_inventory import fetch_inventory, week_evidence
 from sleeper_dynasty.api.nfl_schedule import EspnPaused, fetch_week_evidence
@@ -88,6 +88,20 @@ def edition_from_snapshot(snapshot, *, generated_at, facts_digest=None):
             matchups[-1]["bracket_note"] = (
                 "Toilet bowl: the higher score won this game, and the LOWER score moves on toward last place. "
                 "In bracket.losers, w names the team that moves on, not the team that won.")
+        if pair.get("nfl_weeks"):
+            first, last = pair["nfl_weeks"][0], pair["nfl_weeks"][-1]
+            matchups[-1]["nfl_weeks"] = pair["nfl_weeks"]
+            matchups[-1]["schedule_note"] = (
+                (f"This game was played over NFL weeks {first} and {last} and decided by the two-week total."
+                 if first != last else f"This game was played in NFL week {first} only.")
+                + " Its weeks differ from the other games in this recap: these teams' scores from any other week"
+                  " do not count in it, and its totals are not comparable with theirs.")
+    halfway = [{"teams": [{"team": names[rid], "points_so_far": points} for rid, points in zip(game["rosters"], game["scores"])],
+        "nfl_weeks": game["nfl_weeks"], "weeks_played": game["weeks_played"], "result_source": game["source_id"],
+        "note": f"Unfinished two-week game. Week {game['nfl_weeks'][-1]} still counts, so nobody has won or lost it yet."
+                + (" Toilet bowl: the higher two-week total wins the game and the LOWER total moves on toward last place."
+                   if game.get("lower_score_advances") else "")}
+        for game in snapshot.get("in_progress") or []]
     facts = {"week": snapshot["week"], "period_id": snapshot["period_id"], "text_contract": "period-text-v1",
         "league_name": snapshot.get("league_name", "League"), "matchups": matchups,
         "standings": [], "high_scorer": None, "low_scorer": None,
@@ -95,6 +109,7 @@ def edition_from_snapshot(snapshot, *, generated_at, facts_digest=None):
         "lineups": [], "standings_race": {"available": False}, "bets": {"available": False},
         "player_context": {}, "participant_coverage": source_facts(snapshot)["participants"],
         "source_snapshot": source_facts(snapshot), "recap_facts_digest": facts_digest or readiness.competitive_digest(snapshot),
+        **({"games_in_progress": halfway} if halfway else {}),
         "result_scope": "Complete scoring round" if snapshot["phase"] == "post" else "Completed week"}
     return {"season": snapshot["season"], "week": snapshot["week"], "league_name": facts["league_name"],
         "generated_at": datetime.fromtimestamp(generated_at, timezone.utc).isoformat(),
@@ -351,6 +366,16 @@ async def _collect_recap(client, league_id, cache_dir, fence, now: int, *, force
             except Exception:
                 period_errors.append(f"scoreboard:{week}:unavailable")
                 log.exception("Recap scoreboard failed league=%s week=%s", league_id, week)
+        if period["phase"] == "post" and period.get("provider") != "yahoo":
+            period.setdefault("playoff_week_start", settings.get("playoff_week_start"))
+        for week in carried_weeks(bracket, period):
+            # The first half of a two-week toilet bowl game that ends here.
+            raw = await fetch(f"matchups:{week}", f"/league/{league_id}/matchups/{week}")
+            period_sources[f"matchups:{week}"] = sources[f"matchups:{week}"]
+            if isinstance(raw, list):
+                scores[str(week)] = _scores(raw)
+            else:
+                period_errors.append(f"matchups:{week}:unavailable")
         built = build_participants(roster_data, scores, bracket, period)
         snapshot = {**period, **built, "league_id": league_id, "league_name": (league or {}).get("name", "League"),
             "current_period_id": current_period_id,
