@@ -87,6 +87,11 @@ _OBJECT_ENDS = (
     r"although|cost|costs|costing|meant|required|plus|versus|vs|over|against"
 )
 
+# A second trade verb takes over the sentence: in "landed Gibbs and shipped
+# McCaffrey" McCaffrey is the object of "shipped", not of "landed".
+_GAVE_NEXT = _SOLD_VERBS + r"|sold|shipped|gave|sent|traded|dealt|moved|flipped|swapped|lost"
+_GOT_NEXT = _BOUGHT_VERBS + r"|bought|got|received|took|gained|won"
+
 _PICK_RE = re.compile(r"\bpick\b", re.I)
 
 
@@ -128,10 +133,11 @@ def _subject_did(text: str, owner: str, verbs: str, name: str) -> str:
     pronoun-subject reversals on purpose; the epithet rule and the upstream
     deterministic fields cover those, and a false positive would loop forever.
     """
+    opposite = _GAVE_NEXT if verbs == _BOUGHT_VERBS else _GOT_NEXT
     for variant in _name_variants(name):
         pat = re.compile(
             rf"\b{re.escape(owner)}\b(?!['’]s)(?:\s+\w+){{0,3}}?\s+"
-            rf"(?:{verbs})\b(?:\s+(?!(?:{_OBJECT_ENDS})\b)\w+){{0,4}}?\s+{re.escape(variant)}\b", re.I)
+            rf"(?:{verbs})\b(?:\s+(?!(?:{_OBJECT_ENDS}|{opposite})\b)\w+){{0,4}}?\s+{re.escape(variant)}\b", re.I)
         found = pat.search(text)
         if found:
             return " ".join(found.group(0).split())

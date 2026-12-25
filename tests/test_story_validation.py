@@ -182,3 +182,16 @@ def test_a_new_clause_after_the_verb_is_not_the_verbs_object():
 def test_a_player_on_both_halves_of_one_side_has_no_direction_to_reverse():
     facts = _facts(tom_received="Mike Evans (WR) · Chris Olave (WR)", tom_given="Chris Olave (WR)")
     assert find_violations("Taylor wins", "Taylor acquired Chris Olave again.", facts) == []
+
+
+def test_the_opposite_verb_takes_the_player_from_the_first_one():
+    # A correct story failed for good on 2026-12-08: "landed Gibbs and shipped McCaffrey".
+    facts = _facts(tom_received="Mike Evans (WR)", tom_given="Chris Olave (WR)")
+    for body in (
+        "Taylor landed Mike Evans and shipped Chris Olave.",
+        "Taylor acquired Evans and gave up Olave.",
+        "Taylor sold Chris Olave and landed Mike Evans.",
+    ):
+        assert find_violations("Taylor wins the swap", body, facts) == [], body
+    for body in ("Taylor landed Chris Olave and shipped Mike Evans.", "Taylor shipped Mike Evans."):
+        assert any("reversed direction" in s for s in find_violations("Taylor wins", body, facts)), body
