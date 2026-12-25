@@ -69,7 +69,18 @@ async def observe(db, *, series_id, league_id, feature, subject, event, payload)
     return row
 
 
-def is_new(series, season, feature, payload, now) -> bool:
+async def newest_week(db, season) -> int:
+    """The latest week whose recap this league already started, or its latest
+    regular week. LeagueSeason.latest_week never moves in the playoffs, so
+    without the recaps every playoff week would count as old, or as new."""
+    from app.services.generation.recap_models import RecapEpisode
+    started = await db.scalar(select(func.max(RecapEpisode.week)).where(
+        RecapEpisode.series_id == season.series_id, RecapEpisode.season == season.season,
+        RecapEpisode.admitted_at > 0))
+    return max(season.latest_week or 0, started or 0)
+
+
+def is_new(newest, season, feature, payload, now) -> bool:
     """This week's recap, a trade from the last seven days, a current blurb.
 
     Anything else is older content, which is written too, but only from the
@@ -78,11 +89,15 @@ def is_new(series, season, feature, payload, now) -> bool:
     scope = payload.get("target", {}).get("scope")
     if scope and scope not in ("all", str(season.season)):
         return False
-    if payload.get("phase") not in (None, "regular") or payload.get("season") not in (None, season.season):
+    if feature != "analyst" and payload.get("phase") not in (None, "regular"):
+        return False
+    if payload.get("season") not in (None, season.season):
         return False
     if feature == "trade_story":
         return int(payload.get("event_at") or 0) >= now - 7 * 86400
-    return bool(season.latest_week) and payload.get("week") == season.latest_week
+    if feature == "analyst":
+        return bool(newest) and int(payload.get("week") or 0) >= newest
+    return bool(newest) and payload.get("week") == newest
 
 
 async def waiting_reason(db, series, season, feature, payload, now=None) -> str:
@@ -104,7 +119,9 @@ async def waiting_reason(db, series, season, feature, payload, now=None) -> str:
         if await whole_season(db, series.id, payload) or int(payload.get("week") or 0) >= season.latest_week:
             return ""
         return "past_week"
-    if season.season == current and is_new(series, season, feature, payload, now):
+    if season.season == current and is_new(
+            await newest_week(db, season) if feature == "analyst" else season.latest_week,
+            season, feature, payload, now):
         return ""
     return "" if await history_auto(db, feature, now) else "monthly_limit_reserved"
 
@@ -124,13 +141,9 @@ async def automatic_eligibility(db, season, feature, payload, now):
         from app.services.recap_video.readiness import require_readiness
         from app.services.generation.store import Held
         try:
-            admitted = await require_readiness(db, season.series_id, payload, league_id=season.league_id, automatic=True)
+            await require_readiness(db, season.series_id, payload, league_id=season.league_id, automatic=True)
         except Held as exc:
             return exc.code
-        if admitted:
-            # Exact admitted identity remains usable at rollover. Permission,
-            # feature and actor checks remain at admission/dispatch/publication.
-            return ""
     return await waiting_reason(db, await db.get(LeagueSeries, season.series_id), season, feature, payload, now)
 
 

@@ -39,7 +39,7 @@ MAX_WRITES = 3
 MAX_CLOSED = 12  # attempts that never sent a request cost nothing, but must still end
 DELAYS = (300, 1800, 7200, 21600)
 LIMIT_RECHECK = 6 * 3600
-LIMIT_REASONS = ("monthly_limit_reached", "legacy_budget_reached", "legacy_budget_unknown",
+LIMIT_REASONS = ("monthly_limit_reached", "monthly_limit_reserved", "legacy_budget_reached", "legacy_budget_unknown",
                  "recap_historical_accounting_unknown")
 # The job itself is sound; what stopped it passes. Everything else is closed
 # and written again from the current facts.

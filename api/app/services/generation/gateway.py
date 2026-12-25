@@ -89,6 +89,14 @@ class Gateway:
                 reason = await automatic_eligibility(db, season, job.feature, json.loads(job.payload_json), stamp())
                 if reason:
                     raise Held(reason)
+            elif job.actor_kind == "scheduler" and not job.calls:
+                # Many older pieces can be queued at once. Each one checks
+                # again that it is not spending this week's share.
+                from app.services.generation.models import LeagueSeries
+                from app.services.generation.planner import waiting_reason
+                if await waiting_reason(db, await db.get(LeagueSeries, job.series_id), season, job.feature,
+                                        json.loads(job.payload_json)) == "monthly_limit_reserved":
+                    raise Held("monthly_limit_reserved")
             if job.feature not in config["policy"]["features"]:
                 raise Held("feature_unregistered")
             feature = config["policy"]["features"][job.feature]

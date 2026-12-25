@@ -804,7 +804,13 @@ async def advance_media(maker):
     """API projector joins published article -> normal script queue -> media checkpoints."""
     await reconcile_media_receipts(maker)
     if not get_settings().videos_enabled:
-        return  # Published videos stay viewable; nothing new is made.
+        # Published videos stay viewable; nothing new is made. A request that
+        # was running at the switch-off must still end, or it would count as
+        # running for that league forever.
+        async with maker.begin() as db:
+            await lock_control(db)
+            await _expire(db, stamp())
+        return
     async with maker.begin() as db:
         await lock_control(db)
         from app.services.recap_video import video_scope

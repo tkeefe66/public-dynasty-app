@@ -39,10 +39,10 @@ async def test_blocked_first_page_cannot_starve_other_automatic_candidates(maker
 def test_a_summary_of_an_old_season_is_older_content():
     # Mutation: let summaries of past seasons use the money kept for this month.
     from app.services.generation.planner import is_new
-    series, season = SimpleNamespace(), SimpleNamespace(season=2026, latest_week=2)
+    season = SimpleNamespace(season=2026, latest_week=2)
     row = {"season": 2026, "week": 2}
-    assert is_new(series, season, "gm_rating_blurb", {**row, "target": {"scope": "all"}}, stamp())
-    assert not is_new(series, season, "gm_rating_blurb", {**row, "target": {"scope": "2023"}}, stamp())
+    assert is_new(2, season, "gm_rating_blurb", {**row, "target": {"scope": "all"}}, stamp())
+    assert not is_new(2, season, "gm_rating_blurb", {**row, "target": {"scope": "2023"}}, stamp())
 
 
 @pytest.mark.asyncio
@@ -183,11 +183,7 @@ async def test_a_blurb_closed_for_rewriting_is_admitted_again_exactly_once(maker
                 GenerationOperation.subject == "blurb").order_by(GenerationOperation.created_at))).all()
     first = (await jobs())[0]
     async with maker.begin() as db:
-        await cancel(db, first.id, "owner", "not wanted")   # an owner's cancel stays cancelled
-        (await db.get(GenerationCandidate, "again")).eligible_at = stamp() - 200
-    await admit_automatic(maker)
-    assert len(await jobs()) == 1
-    async with maker.begin() as db:
+        await cancel(db, first.id, "api-self-repair", "did not finish")
         (await db.get(GenerationOperation, first.id)).reason = REWRITE
         (await db.get(GenerationCandidate, "again")).eligible_at = stamp() - 200
     await admit_automatic(maker)

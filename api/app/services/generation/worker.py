@@ -11,8 +11,6 @@ from app.db.models import User
 from app.services.generation.candidate_status import completed_candidate_keys
 from app.services.generation.commands import (
     LEASE_SECONDS,
-    OWNER_RETRY,
-    REWRITE,
     attention,
     authorize_candidate,
     claim_operation,
@@ -92,11 +90,12 @@ async def automatic_candidates(db, *, rotate=False):
         # A paid narrative is generated once per semantic event. Refreshes,
         # model changes and prompt edits never create a new authorization.
         key = "automatic:" + digest([candidate.subject, candidate.event])
-        # Content closed so it can be written again (by self-repair, or by the
-        # owner's Try again) earns exactly one new key per closure.
+        # Every closed attempt earns exactly one new key, whatever closed it.
+        # An old reason must not leave a finished week without its recap.
+        # Self-repair bounds how often it closes one (MAX_WRITES, MAX_CLOSED).
         rewrites = await db.scalar(select(func.count()).select_from(GenerationOperation).where(
             GenerationOperation.subject == candidate.subject, GenerationOperation.state == "cancelled",
-            GenerationOperation.reason.in_((REWRITE, OWNER_RETRY))))
+            GenerationOperation.kind == "generation"))
         if rewrites:
             key += f":rewrite{rewrites}"
         if await db.scalar(select(GenerationOperation.id).where(GenerationOperation.authorization_key == key)):

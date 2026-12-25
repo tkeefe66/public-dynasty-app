@@ -34,6 +34,22 @@ def upgrade():
         reason='Owner decision: one monthly limit of $50 for all AI and voice costs',
         before_json=json.dumps({'value': before}), after_json=json.dumps({'value': '50.0'}),
         created_at=int(time.time())))
+    close_old_corrections(conn)
+
+
+def close_old_corrections(conn):
+    """The old code prepared a rewrite for every score change and then refused
+    the outdated ones forever. Nothing refuses them now, so they are closed.
+    A changed winner prepares its own rewrite from the current scores."""
+    candidates = sa.table('generation_candidates', sa.column('key', sa.String), sa.column('event', sa.String),
+        sa.column('hold', sa.String), sa.column('eligible_at', sa.BigInteger))
+    jobs = sa.table('generation_operations', sa.column('candidate_key', sa.String), sa.column('state', sa.String),
+        sa.column('reason', sa.String), sa.column('active_key', sa.String), sa.column('updated_at', sa.BigInteger))
+    old = candidates.c.event.like('source-correction:%')
+    conn.execute(jobs.update().where(jobs.c.candidate_key.in_(sa.select(candidates.c.key).where(old)),
+        jobs.c.state.in_(('queued', 'held', 'needs_attention'))).values(
+            state='cancelled', reason='old_correction_closed', active_key=None, updated_at=int(time.time())))
+    conn.execute(candidates.update().where(old).values(hold='old_correction_closed', eligible_at=0))
 
 
 def downgrade():
