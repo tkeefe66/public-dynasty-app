@@ -120,28 +120,6 @@ def bounded_plan(operation_id, feature_name, saved, current, max_calls):
     return result
 
 
-def narration_allocations(operation_id, chunks, rate_snapshot, *, replacements=0):
-    """Qualified all-in character rate; each replacement must be explicitly authorized."""
-    required = {"provider", "product", "version", "currency", "unit", "microusd_per_character", "evidence"}
-    if (not isinstance(rate_snapshot, dict) or set(rate_snapshot) != required
-            or any(not isinstance(v, str) or not v for v in rate_snapshot.values())
-            or rate_snapshot["currency"] != "USD" or rate_snapshot["unit"] != "character"):
-        raise Held("pricing_unknown")
-    try:
-        rate = Decimal(rate_snapshot["microusd_per_character"])
-        if not rate.is_finite() or rate <= 0:
-            raise ValueError()
-    except (ValueError, ArithmeticError):
-        raise Held("pricing_unknown") from None
-    if (type(replacements) is not int or not 0 <= replacements <= 1 or not isinstance(chunks, list)
-            or not 1 <= len(chunks) <= 64 or any(not isinstance(s, str) or not s for s in chunks)):
-        raise Held("narration_plan_unbounded")
-    return [dict(key=f"narration:{take}:{index}", category="video", operation_id=operation_id,
-        max_microusd=int((len(text) * rate).to_integral_value(rounding=ROUND_CEILING)),
-        rate_snapshot={**rate_snapshot, "submitted_characters": len(text)})
-        for take in range(replacements + 1) for index, text in enumerate(chunks)]
-
-
 def price_usage(body: dict, snapshot: dict) -> tuple[str, dict, int | None]:
     usage = body.get("usage")
     if not isinstance(usage, dict):

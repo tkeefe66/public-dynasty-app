@@ -99,6 +99,7 @@ const SCOPED_FILES: string[] = [
   "web/components/ShareUrlButton.tsx",
   "web/components/ReceiptButton.tsx",
   "web/components/admin/DauBar.tsx",
+  "web/components/admin/WritingPanel.tsx",
   "web/components/TopBar.tsx",
   "web/components/LeagueSwitcher.tsx",
   "web/components/YearTabs.tsx",

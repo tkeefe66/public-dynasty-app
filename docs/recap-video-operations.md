@@ -1,5 +1,10 @@
 # Weekly recap video operations and release candidate
 
+> **Partly out of date (2026-12-25).** Approvals, reviews, safety stops and
+> per-recap spending limits were removed. Writing runs by itself inside one
+> monthly limit, and videos are switched off. The README's "Automatic writing"
+> section is current; this file is kept as history.
+
 ## Production setup progress, 2026-10-14
 
 - The owner explicitly authorized current and recurring weekly scripts containing

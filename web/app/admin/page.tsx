@@ -1,10 +1,9 @@
 import Link from "next/link";
 import { AdminWorkspace } from "@/components/admin/AdminWorkspace";
 import { BackupStatus, LeagueReport, UserReport } from "@/components/admin/AdminReports";
+import { WritingPanel } from "@/components/admin/WritingPanel";
 import { Shell } from "@/components/Shell";
 import { TopBar } from "@/components/TopBar";
-import { BudgetEditor } from "@/components/BudgetEditor";
-import { LlmCostPanel } from "@/components/LlmCostPanel";
 import { StateMessage } from "@/components/furniture/StateMessage";
 import {
   ApiError,
@@ -48,8 +47,8 @@ export default async function AdminPage() {
     const denied =
       err instanceof ApiError && (err.status === 401 || err.status === 403);
     if (isAdmin && !denied) {
-      const unavailable = <StateMessage tone="negative" kicker="Reporting unavailable" headline="This report is unavailable." body="Refresh to try again. AI writing controls remain available in their own tab." />;
-      return <Shell><TopBar activeNav="admin" /><p role="alert" className="mt-8 text-prose text-neg-strong">Admin reports didn&apos;t load. We couldn&apos;t load usage, league, user, or budget reports. Refresh to try again.</p><AdminWorkspace counts={{ leagues: null, users: null }} backup={<BackupStatus backups={null} />} leagues={unavailable} users={unavailable} budget={unavailable} /></Shell>;
+      const unavailable = <StateMessage tone="negative" kicker="Reporting unavailable" headline="This report is unavailable." body="Refresh to try again. The writing switch is still available in its own tab." />;
+      return <Shell><TopBar activeNav="admin" /><p role="alert" className="mt-8 text-prose text-neg-strong">Admin reports didn&apos;t load. We couldn&apos;t load usage, league, user, or budget reports. Refresh to try again.</p><AdminWorkspace counts={{ leagues: null, users: null }} backup={<BackupStatus backups={null} />} writing={<WritingPanel budget={null} />} leagues={unavailable} users={unavailable} /></Shell>;
     }
     return (
       <Shell>
@@ -84,8 +83,8 @@ export default async function AdminPage() {
   return <Shell><TopBar activeNav="admin" /><AdminWorkspace
     counts={{ leagues: overview.leagues, users: overview.users }}
     backup={<BackupStatus backups={backups} />}
+    writing={<WritingPanel budget={overview.budget} />}
     leagues={<LeagueReport leagues={leagues} />}
     users={<UserReport users={users} activeUsers={activeUsers} memberships={overview.memberships} />}
-    budget={<><BudgetEditor initial={overview.budget} title="App-wide monthly cap" /><LlmCostPanel /></>}
   /></Shell>;
 }

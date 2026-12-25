@@ -8,8 +8,8 @@ import { ApiError, adminOverview, getMe } from "@/lib/api";
 vi.mock("@/auth", () => ({ signOut: vi.fn() }));
 vi.mock("@/components/ThemeToggle", () => ({ ThemeToggle: () => null }));
 vi.mock("@/components/WeekNote", () => ({ WeekNote: () => null }));
-vi.mock("@/components/admin/GenerationControl", () => ({
-  GenerationControl: () => <h2>Generation controls</h2>,
+vi.mock("@/components/admin/WritingPanel", () => ({
+  WritingPanel: () => <h2>Generation controls</h2>,
 }));
 vi.mock("@/lib/api", async (original) => ({
   ...await original<typeof import("@/lib/api")>(),

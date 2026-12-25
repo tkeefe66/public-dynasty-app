@@ -1,5 +1,10 @@
 # Generation controls: rollout and recovery
 
+> **Partly out of date (2026-12-25).** Approvals, reviews, safety stops and
+> per-recap spending limits were removed. Writing runs by itself inside one
+> monthly limit, and videos are switched off. The README's "Automatic writing"
+> section is current; this file is kept as history.
+
 The application starts with paid work held. Free provider refreshes continue. Dollar caps are a separate policy decision; the existing nonzero monthly budget still stops new requests.
 
 ## Finding the controls

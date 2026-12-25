@@ -9,7 +9,7 @@ function usd(n: number) {
   return `$${n.toFixed(2)}`;
 }
 
-export function BudgetEditor({ initial, title = "Monthly LLM budget" }: { initial: BudgetStatus; title?: string }) {
+export function BudgetEditor({ initial, title = "Monthly limit" }: { initial: BudgetStatus; title?: string }) {
   const [status, setStatus] = useState<BudgetStatus>(initial);
   const [value, setValue] = useState(String(initial.monthly_budget_usd));
   const [saving, setSaving] = useState(false);
@@ -19,7 +19,7 @@ export function BudgetEditor({ initial, title = "Monthly LLM budget" }: { initia
     e.preventDefault();
     const n = parseFloat(value);
     if (Number.isNaN(n) || n < 0) {
-      setMsg("Enter a non-negative number (0 = no cap).");
+      setMsg("Enter a non-negative number (0 = no limit).");
       return;
     }
     setSaving(true);
@@ -50,25 +50,25 @@ export function BudgetEditor({ initial, title = "Monthly LLM budget" }: { initia
         <span className="text-prose text-body">
           spent this month
           {status.monthly_budget_usd > 0
-            ? ` / ${usd(status.monthly_budget_usd)} budget`
-            : " · no cap set"}
+            ? ` / ${usd(status.monthly_budget_usd)} limit`
+            : " · no limit set"}
         </span>
       </div>
       {status.budget_remaining_usd !== null && (
         <p className={`mb-4 text-prose ${over ? "text-neg-strong" : "text-dim"}`}>
           {over
-            ? "Budget reached — LLM generation is paused (graded data still updates)."
+            ? "Limit reached. Writing waits until next month or a higher limit. Published recaps stay up."
             : `${usd(status.budget_remaining_usd)} remaining this month`}
         </p>
       )}
 
-      <form onSubmit={save} className="flex items-center gap-2">
+      <form onSubmit={save} className="flex flex-wrap items-center gap-2">
         <span className="font-mono text-figure text-dim">$</span>
         <input
           type="number"
           min="0"
           step="0.01"
-          aria-label="Monthly budget in dollars"
+          aria-label="Monthly limit in dollars"
           value={value}
           onChange={(e) => setValue(e.target.value)}
           className="w-32 border-b border-rule bg-transparent py-1 font-mono text-figure tabular text-ink focus:border-ink focus:outline-none"
@@ -89,8 +89,8 @@ export function BudgetEditor({ initial, title = "Monthly LLM budget" }: { initia
         )}
       </form>
       <p className="mt-2 max-w-[68ch] text-prose leading-relaxed text-body">
-        Set 0 to disable the cap. When spend reaches the budget, refreshes still
-        run but skip AI prose.
+        One limit for every writing and voice cost in the app. League data keeps
+        updating after it is reached. 0 removes the limit.
       </p>
     </Card>
   );

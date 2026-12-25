@@ -12,11 +12,6 @@ from app.services.generation.recap_models import (RecapAttention, RecapDependenc
 from app.services.generation.store import Conflict, Held, audit, data, digest, dump, lock_control
 
 
-def qualified_episode_count(approvals: list[dict]) -> int:
-    current = {row['episode_id']: row['passed'] for row in approvals}
-    return sum(value is True for value in current.values())
-
-
 async def attention(db, episode, state, reason):
     key = digest([episode, state, reason])
     if not await db.get(RecapAttention, key):

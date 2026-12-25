@@ -4,17 +4,9 @@ import os
 import tempfile
 import uuid
 from pathlib import Path
-from typing import Protocol
 
 MAX_ASSET = 64 * 1024 * 1024
 ORPHAN_GRACE_SECONDS = 7 * 86400
-
-
-class PrivateMediaStore(Protocol):
-    def put_verified(self, key: str, data: bytes, sha256: str) -> None: ...
-    def head(self, key: str) -> dict: ...
-    def read_range(self, key: str, start: int, end: int) -> bytes: ...
-    def delete_unreferenced(self, key: str) -> None: ...
 
 
 def valid_key(key):

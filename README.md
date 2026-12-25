@@ -21,9 +21,7 @@ the source data cannot represent weekly bonuses. Unknown active categories or
 malformed rules stop the import with an actionable error. See the complete
 [mapping catalog, source evidence, and coverage limits](docs/yahoo-scoring.md).
 
-After correcting a stopped data refresh, an admin can use **Retry data refresh**
-on its row under **Needs your review**. This reuses the audited job and rechecks the original
-member's access. It cannot retry paid generation or a job with AI-call receipts.
+A stopped data refresh is retried by the app on its own schedule.
 
 ### Weekly recap player context
 
@@ -33,7 +31,7 @@ shared across leagues, fetched at most every six hours per player, and preserved
 under `player_context/` on the existing persistent cache volume. Rate limits and
 source failures retain observations and impose a backoff; scores still refresh.
 The existing automatic refresh scheduler performs collection even when no new
-recap is due or model generation is budget-gated. It must be enabled for ongoing
+recap is due or the monthly limit is reached. It must be enabled for ongoing
 collection; manual refreshes also collect.
 
 The Analyst combines those dated observations with nflverse weekly offensive
@@ -48,25 +46,17 @@ Each new edition saves its evidence and displays publisher/source links on both
 private and shared pages. Shared responses expose source metadata, not raw news
 text or private facts. Existing editions remain unchanged; explicit corrections
 use the existing correction path. No subscription or new model call is added;
-the larger facts packet uses the existing recap model budget. Sleeper can change
+the larger facts packet counts toward the monthly limit. Sleeper can change
 its undocumented news interface, so source availability is reported in the edition.
 
 ---
 
-### Gated weekly recap video
+### Weekly recap video (switched off)
 
-The weekly video workflow joins saved Tuesday readiness, managed written/script
-generation, restricted narration/render workers, finished-preview review and
-revocable public playback. Defaults are $3 video/$5 combined per episode and $15
-video/$25 combined per Denver month. All revisions and unknown provider outcomes
-count toward the same limits. Admin → AI writing → Settings exposes persisted
-league caps and exact recovery state.
-
-See [operator runbook and local acceptance commands](docs/recap-video-operations.md)
-for service ownership, migrations 0011–0019, private storage, restore quarantine,
-release gates and bounded calibration. Local fake-provider acceptance cannot
-qualify the actual voice, Railway isolation, physical phone or message preview;
-paid calibration and deployment require separate approval.
+Weekly videos are off until written recaps have run cleanly for a few weeks. The
+code and every published video are kept. `TRADE_GRADER_VIDEOS_ENABLED=true`
+turns new ones back on; their cost counts toward the same monthly limit. See the
+[video runbook](docs/recap-video-operations.md) for the worker and storage.
 
 ## Architecture
 
@@ -217,39 +207,24 @@ The provider must have advanced to the next week, and every matchup must have
 scores and starter data. Yahoo starters are mapped from their selected lineup
 slots; unrecognized or incomplete lineups block collection. Existing roast
 editions are never regenerated, including on a forced refresh. Missing weeks
-are collected oldest first as private facts and results artifacts. Collection
-does not authorize paid writing or publish an unreviewed recap.
+are collected as private facts, then written by themselves inside the monthly
+limit.
 
-Managed generation requires an active series, an eligible completed week, and
-an applicable automatic policy or explicit approval. Historical weeks and
-exhausted or rejected attempts remain held for operator action. A successful
-review publishes a new revision while preserving the saved facts and earlier
-results. Replay uses the original saved request format and receipts, so a
-prompt upgrade cannot silently re-send an already paid stage. Incomplete
-results and archive errors fail the collection job explicitly. Yahoo rate
-limits use the durable free-refresh cooldown; paid attempts are not retried
-through that free-refresh path. `TRADE_GRADER_AUTO_REFRESH=false` disables
-the refresh loops.
-
-If Yahoo omits its keeper/redraft flags, an admin who belongs to the league can
-record the current season's format under **Writing rules → League setup and
-activation → Review league format**. This supplements verified Yahoo identity
-with an audited owner confirmation for generation eligibility; it does not
-activate writing or approve historical recaps. The confirmation survives
-refreshes for that same season, never carries into a new season, and is held
-if explicit provider evidence conflicts. The UI identifies owner confirmation
-separately from provider verification.
+Every finished week of the current season gets a recap with no approval. A
+failed attempt is written again up to three times. Replay uses the original
+saved request format and receipts, so a prompt upgrade cannot silently re-send
+an already paid stage. `TRADE_GRADER_AUTO_REFRESH=false` disables the refresh
+loops.
 
 Factual review identifies claims that need correction; the correction stage
 makes exact text edits rather than rewriting the whole article,
-and must pass a fresh review before publication. Truncated or
-invalid reviews never publish a draft.
+and the result is reviewed again. A sentence the review still disputes is
+removed and the rest is published. Truncated or invalid reviews never publish a
+draft.
 The reviewer explicitly marks each audit check supported or needing correction.
-Publication requires overall approval and no checks needing correction; supported
-audit notes are not mistaken for errors. Review feedback may paraphrase a claim;
+Supported audit notes are not mistaken for errors. Review feedback may paraphrase a claim;
 it is treated as untrusted editorial input, not an executable edit. Only exact,
-unique replacements are applied,
-and a fresh review must explicitly approve the complete corrected article.
+unique replacements are applied.
 
 The writer uses matchup results, reconstructed standings through that week,
 bench decisions, player performances, and saved owner profiles. The newest
@@ -265,9 +240,8 @@ for every completed matchup and available next-week preview. An
 actionable rejection can receive a correction using the original facts and reviewer
 feedback, followed by a fresh review of the complete corrected draft. The managed
 Analyst policy defaults to four calls: draft, review, correction, and final review.
-A rejected or invalid final review, provider error, or truncation leaves the
-draft private and the job needing attention. Failed explicit corrections preserve
-the prior text. New requests include an evidence index tying bench swaps to the
+An invalid final review, provider error, or truncation leaves the draft private
+and the week is written again. New requests include an evidence index tying bench swaps to the
 specific owner and players, distinguishing fantasy points from yards, and dating
 news against each player's NFL kickoff. Old saved requests retain their original
 prompt format for safe receipt replay.
@@ -301,14 +275,14 @@ changes do not remove editions, and the existing volume backup includes them.
 Corrupt archives fail closed instead of overwriting saved history. The archive
 API uses the league membership guard and does not admit public link-preview tokens.
 
-Explicit operator corrections use `generate_analyst(..., correction_week=week,
-correction_reason=reason)`. They pass the same generation/review checks and append
-a revision under `analyst/<league_id>/revisions/<season>-<week>/`; the original
-file is never changed. The page shows the latest revision, its correction note,
-and expandable original text. Scheduled and forced refreshes do not correct or
-overwrite an existing edition.
+A published recap stays up whatever happens to its source. If a corrected score
+changes who won a game, the recap is written again once and the new text
+replaces the old as a revision under
+`analyst/<league_id>/revisions/<season>-<week>/`; the original file is never
+changed. The page shows the latest revision, its correction note, and expandable
+original text.
 
-Generation needs `ANTHROPIC_API_KEY` and available LLM budget. Automatic timing
+Generation needs `ANTHROPIC_API_KEY` and room in the monthly limit. Automatic timing
 uses `TRADE_GRADER_AUTO_REFRESH` and `TRADE_GRADER_REFRESH_INTERVAL_SECONDS`
 (default three hours); generation begins on an eligible refresh after rollover,
 not immediately at the Monday game's final whistle.
@@ -365,13 +339,7 @@ The browser submits `POST /api/league/{id}/refresh-jobs` and observes
 `GET /api/league/{id}/refresh-jobs/{job_id}`. The worker continues after the
 browser closes; the legacy GET/SSE refresh endpoint returns 410.
 
-After fixing an import error, an administrator can choose **Retry data refresh**
-directly on the stopped import under **Needs your review**. The action reads the
-current job state before requeuing the saved job, retains its original account,
-and rechecks current access. Failed first imports use the name captured when the
-league was added, with a league-ID fallback if no name is available. Cancelled
-refreshes can also be replaced by a new explicit request without waiting for the scheduler's
-cooldown. Replaying the old request still returns the old job.
+A stopped import is retried by the app on its own schedule.
 
 Yahoo scoring bonuses are normalized as cumulative per-week thresholds: every
 reached target adds its configured points. Calculated weekly actuals use those
@@ -382,45 +350,22 @@ unavailable. Projection comparisons are omitted when their source cannot
 represent the league's weekly threshold awards. Encoded rules saved by the
 initial bonus release remain readable alongside the typed scoring model.
 
-### Automatic writing and review
+### Automatic writing
 
-**Review problems** explains stopped work and publication failures, shows the
-next supported action and its cost consequences, and groups attempts for the
-same event. Cancellation keeps history. **Copy issue details** supplies a
-diagnostic report for Codex when an app fix or uncertain request needs investigation.
-Saved writing is reused for publication retries without another AI request.
+Recaps, trade stories and profiles are written with nothing to approve. **Admin
+→ Writing** is the whole control panel:
 
-**Start writing** provides selection, request review, then a visible **Approve &
-start writing** button. Selection and review make no provider calls. Historical
-catch-up and features set to **Ask me first** use this explicit approval flow.
-The candidate catalog records observed content, not failed jobs or required approvals.
+- one switch that turns writing on or off (published text stays up either way);
+- one monthly limit for every writing and voice cost, $50 by default. Work over
+  it waits and continues by itself. Older content stops earlier, so this week's
+  writing has room;
+- **Needs you**, which lists only what the app could not fix after its own
+  retries, each with **Try again**, and Yahoo leagues that need a sign-in;
+- where the money went.
 
-A replacement review cancels the stopped attempt and prepares a separate paid
-approval. Its semantic event receives a durable manual-approval audit gate:
-collection and automatic scheduling cannot start it while approval is pending.
-Unknown earlier outcomes or charges require investigation before replacement.
-
-For a weekly recap with a saved, explicitly rejected factual review, recovery
-can reuse that exact draft and its original evidence. The separate approval
-allows at most two new requests: one passage correction and one independent
-review of the complete corrected article. It does not pay for a fresh draft.
-The old requests and charges stay recorded. Changed source receipts, facts,
-permissions, or publication state stop the repair; another rejection remains
-unpublished and cannot automatically acquire another allowance. Preparing or
-inspecting a repair does not clear an open safety stop or send an AI request.
-
-**Automatic** handles new eligible events under each league's effective policy.
-Enabling or resuming it does not approve historical work accumulated before
-activation; the one-time catch-up preview selects eligible missing content for
-a separate, explicit batch approval. Per-league settings and pauses continue to
-apply.
-
-The review list filters eligibility before pagination and bulk selection.
-Completed content, active or stopped jobs, blocked items, and new events already
-covered by Automatic are excluded. Campaign preview and application recheck
-completion and eligibility. Automatic admission also recognizes an event already
-completed through a manual campaign, while a later weekly summary remains a new
-event. Revisions to saved prose use an explicit correction from **Saved content**.
+The owner also gets one email when something new lands on that list. If a server
+setting (`TRADE_GRADER_GENERATION_EMERGENCY_PAUSE`, or a missing
+`TRADE_GRADER_GENERATION_EXECUTION_EPOCH`) holds writing back, the page says so.
 
 ### Franchise Rating + the Franchise Ratings leaderboard
 
@@ -511,9 +456,9 @@ add `--apply` to save the latest response through normal publication checks.
 Repeat `--job` for an atomic batch. Recovery never invokes an AI provider,
 changes the request allowance, or edits the original receipts.
 
-Admin has four top-level tabs: **AI writing**, **Leagues**, **Users**, and **Monthly LLM budget**. Leagues and Users support search; usage telemetry sits under Users. Monthly LLM budget brings together the app-wide cap, spending breakdown, and recap limits. Links from a held recap open the relevant league and episode in that tab. Tab selection uses `?tab=writing|leagues|users|budget`, supports browser history and keyboard navigation, and retains recap selection while moving between sections. Backup status and its latest recorded outcome remain available in the Admin header.
+Admin has three tabs: **Writing**, **Leagues** and **Users**. Leagues and Users support search; usage telemetry sits under Users. Tab selection uses `?tab=writing|leagues|users` and supports browser history and keyboard navigation. Backup status stays in the Admin header.
 
-The `/admin` surface (gated to `TRADE_GRADER_ADMIN_EMAILS` users) shows users, leagues, LLM spend + a budget editor, and **product telemetry**. A client beacon posts each route change to `POST /api/events` (user-scoped, query strings stripped) into a `page_events` table; the admin views then surface **active users** (DAU/7d/30d), **per-league activity**, and a **per-user activity drill-down** (`/admin/user/{id}`). User **engagement** is tracked as distinct active days (`users.active_days` / `last_active_at`, stamped once per user per UTC day). No extra config — telemetry uses the existing identity DB and migrations.
+The `/admin` surface (gated to `TRADE_GRADER_ADMIN_EMAILS` users) shows users, leagues, spending + the monthly limit, and **product telemetry**. A client beacon posts each route change to `POST /api/events` (user-scoped, query strings stripped) into a `page_events` table; the admin views then surface **active users** (DAU/7d/30d), **per-league activity**, and a **per-user activity drill-down** (`/admin/user/{id}`). User **engagement** is tracked as distinct active days (`users.active_days` / `last_active_at`, stamped once per user per UTC day). No extra config — telemetry uses the existing identity DB and migrations.
 
 **Admin support access.** An admin may open any league, including ones they hold no membership row for, so a reported bug can be reproduced and another league's setup can be inspected. It is **read-only**: `GET`/`HEAD` bypass the membership check, writes still `403`. `/refresh` is a `GET`, so warming a cold cache to reproduce something still works. Every league route carries a banner while you are in a league that is not yours, so someone else's numbers are never mistaken for your own. There is deliberately **no audit trail** — fine at one admin, worth revisiting before granting `is_admin` to a second person.
 
@@ -650,6 +595,8 @@ One near-miss worth recording: the first scratch container silently failed to bi
 | `ANTHROPIC_API_KEY` | _(unset)_ | Required to generate trade stories during refresh. If absent, stories are skipped with a warning. |
 | `TRADE_GRADER_AUTO_REFRESH` | `true` | In-process scheduler that keeps cached leagues warm. Set `false` to disable. |
 | `TRADE_GRADER_REFRESH_INTERVAL_SECONDS` | `10800` | Auto-refresh interval (default 3 hours). |
+| `TRADE_GRADER_LLM_MONTHLY_BUDGET_USD` | `50` | The one monthly limit for writing and voice costs, until one is saved on the admin page. `0` removes it. |
+| `TRADE_GRADER_VIDEOS_ENABLED` | `false` | Makes new weekly videos when `true`. Published videos stay up either way. |
 | `TRADE_GRADER_LLM_MIN_INTERVAL_SECONDS` | `72000` | Minimum gap between LLM prose passes (default 20 hours; `0` disables the time throttle). The offseason gate skips prose regeneration independently of this. |
 | `TRADE_GRADER_AUTH_BACKEND_SECRET` | _(unset)_ | Shared HS256 secret the backend uses to verify the token minted by the web app. **Must equal the web `AUTH_BACKEND_SECRET`.** Without it every authenticated request 401s. |
 | `TRADE_GRADER_DATABASE_URL` | SQLite under cache dir | Identity DB (users, league memberships, sessions). Prod uses managed Postgres (`postgresql://…`, auto-normalized to `asyncpg`); unset falls back to a SQLite file. |

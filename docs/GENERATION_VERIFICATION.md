@@ -1,5 +1,10 @@
 # Generation hardening verification
 
+> **Partly out of date (2026-12-25).** Approvals, reviews, safety stops and
+> per-recap spending limits were removed. Writing runs by itself inside one
+> monthly limit, and videos are switched off. The README's "Automatic writing"
+> section is current; this file is kept as history.
+
 Automated checks use synthetic identities and fake provider transport. No paid provider request is needed. PostgreSQL races and migrations require the isolated `GENERATION_TEST_DATABASE_URL`; CI provisions it.
 
 Final local verification on 2026-09-30: **1,070 engine tests, 991 API tests (including native PostgreSQL races and migrations), and 865 web tests passed**. TypeScript, changed generation UI lint, generation-module Ruff, production web build, and the network-disabled locked API container contract passed. No production migration, deployment, activation or paid provider call was performed.

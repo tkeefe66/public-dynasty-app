@@ -4,8 +4,7 @@ import AdminPage from '../app/admin/page';
 import { adminOverview, getMe } from '../lib/api';
 
 vi.mock('@/components/TopBar', () => ({ TopBar: () => null }));
-vi.mock('@/components/admin/GenerationControl', () => ({ GenerationControl: ({ adminSection, budgetContent }: { adminSection: string; budgetContent: React.ReactNode }) => <><p hidden={adminSection === 'budget'}>Writing workspace</p>{adminSection === 'budget' && budgetContent}</> }));
-vi.mock('@/components/LlmCostPanel', () => ({ LlmCostPanel: () => <p>Cost breakdown</p> }));
+vi.mock('@/components/admin/WritingPanel', () => ({ WritingPanel: () => <p>Writing workspace</p> }));
 vi.mock('@/lib/api', () => ({
   ApiError: class extends Error { constructor(public status: number, message: string) { super(message); } },
   getMe: vi.fn(async () => ({ is_admin: true })),
@@ -17,11 +16,11 @@ vi.mock('@/lib/api', () => ({
 }));
 afterEach(() => { cleanup(); window.history.replaceState(null, '', '/admin'); });
 
-it('separates Admin reports, usage, and monthly spending into four accessible tabs', async () => {
+it('separates Admin reports, and usage into three accessible tabs', async () => {
   // Mutation: remove hidden from report panels, exposing every report below AI writing.
   render(await AdminPage());
   const tabs = screen.getByRole('tablist', { name: 'Admin sections' });
-  expect(within(tabs).getAllByRole('tab')).toHaveLength(4);
+  expect(within(tabs).getAllByRole('tab')).toHaveLength(3);
   expect(screen.getByText('Writing workspace')).toBeVisible();
   expect(screen.queryByRole('heading', { name: 'Usage' })).not.toBeInTheDocument();
   fireEvent.click(within(tabs).getByRole('tab', { name: /Leagues/ }));
@@ -31,11 +30,8 @@ it('separates Admin reports, usage, and monthly spending into four accessible ta
   fireEvent.click(within(tabs).getByRole('tab', { name: /Users/ }));
   expect(screen.getByRole('heading', { name: 'Usage' })).toBeVisible();
   expect(screen.getByRole('searchbox', { name: 'Search users' })).toBeVisible();
-  fireEvent.click(within(tabs).getByRole('tab', { name: 'Monthly LLM budget' }));
-  expect(screen.getByLabelText('Monthly budget in dollars')).toBeVisible();
-  expect(screen.getByText('Cost breakdown')).toBeVisible();
   expect(screen.getByText('Writing workspace')).not.toBeVisible();
-  expect(window.location.search).toBe('?tab=budget');
+  expect(window.location.search).toBe('?tab=users');
 });
 
 it('keeps the Admin tabs available during a report outage without inventing counts', async () => {
@@ -65,7 +61,7 @@ it('supports direct links, keyboard tabs, and browser history without losing bac
   const users = screen.getByRole('tab', { name: /Users/ });
   expect(users).toHaveAttribute('aria-selected', 'true');
   fireEvent.keyDown(users, { key: 'Home' });
-  expect(screen.getByRole('tab', { name: 'AI writing' })).toHaveFocus();
+  expect(screen.getByRole('tab', { name: 'Writing' })).toHaveFocus();
   window.history.replaceState(null, '', '/admin?tab=leagues');
   fireEvent.popState(window);
   expect(screen.getByRole('tab', { name: /Leagues/ })).toHaveAttribute('aria-selected', 'true');

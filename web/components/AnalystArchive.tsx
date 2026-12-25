@@ -94,7 +94,7 @@ export function AnalystArchive({ leagueId, editions, pending = [], selected, med
             </header>
             {media && <RecapMedia token={media.token} mediaBase={media.mediaBase} media={media.info} week={edition.week} />}
             {mediaError && <p role="status" className="mb-6 text-sm text-dim">Video and audio could not be loaded. Reload this page to try again. The article is still available.</p>}
-            {!media && !mediaError && videoStatus && videoStatus.status !== "published" &&
+            {!media && !mediaError && videoStatus && !["published", "disabled"].includes(videoStatus.status) &&
               <p role="status" className="mb-6 text-sm text-dim">{videoStatus.message}</p>}
             <Article markdown={edition.markdown} />
             <AnalystSources sources={edition.sources} note={edition.context_note} />
@@ -108,7 +108,7 @@ export function AnalystArchive({ leagueId, editions, pending = [], selected, med
           </> : <>
             <h2 className="font-display text-title font-bold">{selected ? "That edition is not available yet." : "The first edition is on its way."}</h2>
             <p className="mt-4 text-prose leading-relaxed text-body">Completed weeks become saved editions after the writing and factual review are finished. Each published recap stays here for the season and beyond.</p>
-            <p className="mt-3 text-sm text-dim">If writing is paused or factual review fails, the next recap stays unpublished until it is ready.</p>
+            <p className="mt-3 text-sm text-dim">A finished week usually has its recap within a day.</p>
           </>}
         </article>
       </Panel>

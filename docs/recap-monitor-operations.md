@@ -1,5 +1,10 @@
 # Railway weekly recap monitor
 
+> **Partly out of date (2026-12-25).** Approvals, reviews, safety stops and
+> per-recap spending limits were removed. Writing runs by itself inside one
+> monthly limit, and videos are switched off. The README's "Automatic writing"
+> section is current; this file is kept as history.
+
 The Railway API hosts an opt-in monitor independently of the desktop app and
 the existing fifteen-minute free-refresh scheduler. It starts no new AI work
 itself. The existing generation gateway still owns every provider dispatch,

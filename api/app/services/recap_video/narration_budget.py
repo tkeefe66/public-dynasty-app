@@ -4,7 +4,7 @@ import json
 from sqlalchemy import select
 
 from app.services.generation.recap_models import RecapBudgetAllocation, RecapBudgetPlan
-from app.services.generation.store import Held, digest, dump, lock_control
+from app.services.generation.store import Held, digest, lock_control
 from sleeper_dynasty.engine.recap_narration import MAX_SUBMITTED_CHARACTERS, MAX_CHUNK_CHARACTERS, MAX_CHUNKS
 
 ENVELOPE_KEY = 'narration-envelope'

@@ -261,18 +261,6 @@ async def test_a_dearer_answer_is_recorded_at_its_real_cost_and_nothing_stops(ma
     assert transport.sends == 2
 
 
-def test_narration_uses_final_characters_and_all_authorized_chunks():
-    # Mutation: use script estimates instead of submitted chunks or omit replacements.
-    from app.services.generation.accounting import narration_allocations
-    rate = dict(provider="qualified", product="tts", version="v1", currency="USD",
-                unit="character", microusd_per_character="80", evidence="account-qualified")
-    allocations = narration_allocations("op", ["a" * 2000, "b" * 123], rate, replacements=1)
-    assert len(allocations) == 4
-    assert sum(a["max_microusd"] for a in allocations) == 2 * 2123 * 80
-    with pytest.raises(Held, match="pricing_unknown"):
-        narration_allocations("op", ["text"], {**rate, "voice_adjustment": "unknown"})
-
-
 def test_unknown_receipt_rate_dimensions_remain_unpriced():
     # Mutation: price familiar token fields while silently dropping a new billed dimension.
     from app.services.generation.accounting import price_usage, pricing

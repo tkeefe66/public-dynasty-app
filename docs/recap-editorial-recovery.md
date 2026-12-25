@@ -1,5 +1,10 @@
 # Editorial recovery of a saved video script
 
+> **Partly out of date (2026-12-25).** Approvals, reviews, safety stops and
+> per-recap spending limits were removed. Writing runs by itself inside one
+> monthly limit, and videos are switched off. The README's "Automatic writing"
+> section is current; this file is kept as history.
+
 ## Automatic weekly text corrections
 
 New canonical recaps use the `period-text-v1` input contract. Writer and reviewer

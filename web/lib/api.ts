@@ -442,10 +442,37 @@ export function adminBackups(): Promise<AdminBackupStatus> {
   return jsonFetch<AdminBackupStatus>(`${BASE}/admin/backups`);
 }
 
-export function generationRequest<T>(path = "", body?: unknown, method = "POST"): Promise<T> {
-  return jsonFetch<T>(`${BASE}/admin/generation${path}`, body === undefined ? undefined : {
-    method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+export interface WritingStatus {
+  writing_on: boolean;
+  /** A server setting has switched writing off; the page cannot undo it. */
+  server_paused: boolean;
+  working: number;
+  waiting_for_limit: number;
+  /** When the writing service is asked again, or 0. Unix seconds. */
+  service_retry_at: number;
+  failed: { id: string; league_id: string; league_name: string | null; feature: string;
+    about: string; cause: string; since: number }[];
+  reconnect: { league_id: string; name: string | null; members: { name: string; reason: string }[] }[];
+  checked_at: number;
+}
+
+function post<T>(path: string, body: unknown): Promise<T> {
+  return jsonFetch<T>(`${BASE}/admin/generation${path}`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
+}
+
+export function writingStatus(): Promise<WritingStatus> {
+  return jsonFetch<WritingStatus>(`${BASE}/admin/generation`);
+}
+
+export function setWriting(on: boolean): Promise<WritingStatus> {
+  return post<WritingStatus>("/writing", { on });
+}
+
+/** Give something the app stopped on one more round of tries. */
+export function tryAgain(id: string): Promise<{ id: string; state: string }> {
+  return post("/try-again", { id });
 }
 
 export function setBudget(monthlyBudgetUsd: number): Promise<BudgetStatus> {

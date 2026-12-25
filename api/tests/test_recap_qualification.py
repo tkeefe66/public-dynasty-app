@@ -4,14 +4,6 @@ from sqlalchemy import select
 from app.services.generation.store import dump, Held
 
 
-def test_qualification_counts_distinct_current_successful_episodes():
-    # Mutation: count repeated approvals, or count an earlier pass after a failed current review.
-    from app.services.recap_video.corrections import qualified_episode_count
-    assert qualified_episode_count([{'episode_id':'e1','passed':True}, {'episode_id':'e1','passed':True},
-        {'episode_id':'e2','passed':False}]) == 1
-    assert qualified_episode_count([{'episode_id':'e1','passed':True}, {'episode_id':'e1','passed':False}]) == 0
-
-
 @pytest.mark.asyncio
 async def test_absent_calibration_never_enables_automatic_media(maker):
     # Mutation: feature mode or cap-save alone grants rollout authority.

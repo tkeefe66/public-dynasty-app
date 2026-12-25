@@ -41,6 +41,10 @@ const WRITER_LABELS: Record<string, string> = {
   gm_rating_blurb: "GM Profiles",
   franchise_blurb: "Franchise Outlooks",
   recap: "Weekly Recap",
+  recap_repair: "Weekly Recap corrections",
+  recap_review: "Weekly Recap fact checks",
+  analyst: "Weekly Recap",
+  recap_video: "Weekly Video",
 };
 
 const PERIOD_LABELS: Record<Period, string> = {
@@ -92,7 +96,7 @@ export function LlmCostPanel() {
           All time" is self-evidently a period. */}
       <div className="mb-5 flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-rule pb-1.5">
         <div className="font-mono text-label uppercase tracking-[0.16em] text-dim">
-          LLM spend
+          Spend
         </div>
         <SegmentControl<Period>
           aria-label="Filter spend by period"
@@ -111,8 +115,8 @@ export function LlmCostPanel() {
 
       {loading && <IndeterminateBar className="max-w-[220px]" label="Loading cost data" />}
       {!!data?.unknown_cost_attempts && <p role="status" className="mt-3 text-prose text-warn-strong">
-        {data.unknown_cost_attempts} request(s) have an unknown cost. Totals include known costs only.
-        Review these requests under AI writing → Recovery.
+        {data.unknown_cost_attempts} request(s) came back without a cost. Totals here leave them out; the
+        monthly limit counts them at the most they could have cost.
       </p>}
 
       {!loading && data && (
@@ -139,31 +143,6 @@ export function LlmCostPanel() {
             </Panel>
           </div>
 
-          {/* Monthly budget guardrail */}
-          {data.monthly_budget_usd > 0 && (
-            <div className="mb-6">
-              <div className="flex items-center justify-between border-t border-rule pt-1.5">
-                <span className="font-mono text-label uppercase tracking-[0.1em] text-dim">
-                  Monthly LLM budget
-                </span>
-                <span className="font-mono text-figure tabular">
-                  {fmt(data.month_to_date_usd)} / {fmt(data.monthly_budget_usd)}
-                </span>
-              </div>
-              {data.budget_remaining_usd !== null && (
-                <p
-                  className={`mt-1 text-figure ${
-                    data.budget_remaining_usd <= 0 ? "text-neg-strong" : "text-dim"
-                  }`}
-                >
-                  {data.budget_remaining_usd <= 0
-                    ? "Budget reached — LLM generation paused (graded data still updates)."
-                    : `${fmt(data.budget_remaining_usd)} remaining this month`}
-                </p>
-              )}
-            </div>
-          )}
-
           {/* Daily spend as one ink bar per day, square, on a hairline
               baseline. A cost is not a signed outcome, so the bars stay ink —
               never --pos-bar/--neg-bar. Each day's total and call count stay
@@ -172,7 +151,7 @@ export function LlmCostPanel() {
             <div className="mb-6">
               <div
                 role="img"
-                aria-label="Daily LLM spend"
+                aria-label="Daily spend"
                 className="mb-1 flex h-20 items-end gap-0.5 border-b border-rule"
               >
                 {data.daily.map((day) => (
@@ -194,7 +173,7 @@ export function LlmCostPanel() {
 
           {data.total_calls === 0 && (
             <p className="mb-4 text-figure text-dim">
-              No LLM calls recorded for this period.
+              Spending for this period will show here.
             </p>
           )}
 
