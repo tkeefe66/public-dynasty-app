@@ -19,7 +19,10 @@ async def test_last_allowance_race_has_one_winner(pgmaker):
     # Mutation: remove global admission lock; concurrent transactions overspend.
     await seed(pgmaker)
     async with pgmaker.begin() as db:
+        from app.repositories.app_settings import set_monthly_budget
         await lock_control(db)
+        # Room for one of these and not for two.
+        await set_monthly_budget(db, allocation()["max_microusd"] * 1.5 / 1_000_000)
     async def reserve(i):
         try:
             async with pgmaker.begin() as db:
@@ -76,7 +79,7 @@ async def test_unrelated_managed_work_shares_last_app_allowance(pgmaker):
     first = asyncio.create_task(Gateway(pgmaker, transport, epoch="test-epoch").invoke("job", 1, 1, REQUEST))
     await transport.started.wait()
     try:
-        with pytest.raises(Held, match="legacy_budget_reached"):
+        with pytest.raises(Held, match="monthly_limit_reached"):
             await Gateway(pgmaker, transport, epoch="test-epoch").invoke("other-job", 1, 1, REQUEST)
     finally:
         transport.release.set()

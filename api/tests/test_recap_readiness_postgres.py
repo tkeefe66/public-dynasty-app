@@ -50,7 +50,7 @@ async def test_workflow_migration_preserves_receipts_and_registered_schema(pgmak
 
 
 @pytest.mark.asyncio
-async def test_concurrent_observers_preserve_every_snapshot_and_single_identity(pgmaker):
+async def test_concurrent_observers_keep_one_episode_and_store_the_same_facts_once(pgmaker):
     # Removing lock_control creates duplicate episode inserts under concurrency.
     await seed_job(pgmaker)
     async with pgmaker.begin() as db:
@@ -64,4 +64,4 @@ async def test_concurrent_observers_preserve_every_snapshot_and_single_identity(
     assert len(set(ids)) == 1
     async with pgmaker() as db:
         assert len(list((await db.scalars(select(RecapEpisode))).all())) == 1
-        assert len(list((await db.scalars(select(RecapObservation))).all())) == 8
+        assert len(list((await db.scalars(select(RecapObservation))).all())) == 1

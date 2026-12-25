@@ -174,7 +174,7 @@ async def test_postgres_budget_admission_combines_known_and_legacy_costs(pgmaker
     if admitted:
         await gateway.invoke(job, 1, 1, REQUEST)
     else:
-        with pytest.raises(Held, match="legacy_budget_reached"):
+        with pytest.raises(Held, match="monthly_limit_reached"):
             await gateway.invoke(job, 1, 1, REQUEST)
 
     async with pgmaker() as db:
