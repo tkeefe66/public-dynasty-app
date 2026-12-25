@@ -39,6 +39,7 @@ def isolated_acceptance_config(monkeypatch, tmp_path, isolate_cache_dir):
         if name.upper().startswith('TRADE_GRADER_'):
             monkeypatch.delenv(name)
     monkeypatch.setenv('TRADE_GRADER_CACHE_DIR', str(tmp_path))
+    monkeypatch.setenv('TRADE_GRADER_VIDEOS_ENABLED', 'true')
     monkeypatch.setenv('TRADE_GRADER_MEDIA_ASSET_ROOT', str(tmp_path/'objects'))
     settings = get_settings()
     assert settings.media_bucket == ''
