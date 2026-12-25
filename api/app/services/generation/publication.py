@@ -66,16 +66,13 @@ async def drain(maker, cache_dir, *, execution_role="api-projector"):
                     if row.feature == "recap_video":
                         raise Held("private_script_not_reader_content")
                     if row.feature == "analyst":
-                        from app.services.recap_video.readiness import require_readiness
-                        episode = await require_readiness(db, row.series_id, json.loads(row.facts_json), league_id=row.league_id)
+                        from app.services.generation.recap_models import RecapEpisode
+                        saved = json.loads(row.payload_json)
+                        episode = await db.scalar(select(RecapEpisode).where(
+                            RecapEpisode.league_id == row.league_id, RecapEpisode.season == saved["season"],
+                            RecapEpisode.week == saved["week"]))
                         previous = (await db.get(ContentArtifact, payload["expected_artifact"])
                                     if payload.get("expected_artifact") else None)
-                        if episode and episode.article_digest and episode.article_digest != row.digest:
-                            from app.services.recap_video.publication import edition_row, withdraw_edition
-                            public=await edition_row(db,episode.league_id,episode.season,episode.week)
-                            if public and not public.withdrawn:
-                                await withdraw_edition(db,episode.league_id,episode.season,episode.week,
-                                    expected_revision=public.authority_revision,actor_id='api-projector',reason='Article revision requires reviewed media reattachment')
                         project_analyst(cache_dir, row, previous)
                         if episode:
                             episode.article_digest = row.digest
@@ -90,9 +87,7 @@ async def drain(maker, cache_dir, *, execution_role="api-projector"):
                 # Telemetry is read from the ledger; do not duplicate legacy JSONL spend.
                 item.delivered = True
             except Held as exc:
-                if exc.code not in ("archive_busy", "schedule_incomplete", "source_error", "games_unresolved",
-                        "facts_unstable", "release_not_due", "schedule_inventory_unqualified", "bracket_unavailable",
-                        "publication_paused", "public_serving_quarantined", "recap_text_source_unavailable"):
+                if exc.code not in ("archive_busy", "publication_paused", "public_serving_quarantined"):
                     item.error = exc.code
                 log.warning("publication held id=%s reason=%s", ident, exc.code)
             except Exception:

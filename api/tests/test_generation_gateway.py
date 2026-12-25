@@ -134,7 +134,8 @@ async def test_malformed_body_is_saved_before_parse_failure(maker):
     async with maker() as db:
         attempt = await db.scalar(select(ProviderAttempt))
         assert json.loads(attempt.receipt_json)["body"] == "not json"
-        assert attempt.usage_state == "unknown"
+        # The answer cannot be read, so the most it could have cost is charged.
+        assert attempt.usage_state == "known" and attempt.cost_microusd > 0
     assert transport.sends == 1
 
 

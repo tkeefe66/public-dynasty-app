@@ -3,7 +3,7 @@ import json
 import pytest
 from sqlalchemy import select
 
-from app.services.generation.store import Held, dump
+from app.services.generation.store import Held
 
 
 @pytest.mark.asyncio
@@ -77,7 +77,7 @@ async def test_a_named_league_gets_videos_for_earlier_weeks_and_others_do_not(ma
         payload = {'week': 3, 'season': 2026, 'episode_id': 'e'}
         held = await observe(db, series_id='series', league_id='synthetic', feature='recap_video',
             subject='recap_video:other', event='3', payload=payload)
-        assert held.hold == 'historical_approval_required'
+        assert held.hold == 'past_week'
         series.name = "Ricos Roughnecks"
         free = await observe(db, series_id='series', league_id='synthetic', feature='recap_video',
             subject='recap_video:named', event='3', payload=payload)

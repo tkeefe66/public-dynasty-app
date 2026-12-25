@@ -4,7 +4,7 @@ from sqlalchemy import func, select
 from app.config import get_settings
 from app.services.generation.models import ProviderAttempt
 from app.services.generation.recap_models import ProviderAccountControl, RecapProviderAttempt
-from app.services.generation.store import Conflict, Held, audit, data, lock_control
+from app.services.generation.store import Held, lock_control
 
 
 def account_alias(provider):
@@ -39,7 +39,9 @@ async def active_attempts(db, *, provider=None, account_key=None, series_id=None
     from app.services.generation.models import GenerationOperation
     total = 0
     for model in (ProviderAttempt, RecapProviderAttempt):
-        query = select(func.count()).select_from(model).where(model.state.in_(("dispatching", "unknown")))
+        # A request whose answer was lost is charged at its ceiling and is not
+        # running any more, so it holds nothing back.
+        query = select(func.count()).select_from(model).where(model.state == "dispatching")
         if dispositioned and model is RecapProviderAttempt:
             query = query.where(~model.id.in_(dispositioned))
         if provider is not None:
@@ -61,42 +63,25 @@ async def require_provider_ready(db, provider: str, account_key: str, now: int, 
     if control.hold:
         raise Held(control.hold)
     row = await account_control(db, provider, account_key)
-    allow_accounting = False
-    if dispositioned and row.hold == 'accounting_attention':
-        unresolved = []
-        for model in (ProviderAttempt, RecapProviderAttempt):
-            unresolved.extend((await db.scalars(select(model.id).where(model.provider == provider,
-                model.account_key == account_key,model.state.in_(('dispatching','unknown','abandoned'))))).all())
-        allow_accounting = bool(unresolved) and set(unresolved).issubset(dispositioned)
-    if row.hold and not allow_accounting:
-        raise Held(row.hold)
     if row.cooldown_until > now:
         raise Held("provider_cooldown")
     if await active_attempts(db, provider=provider, account_key=account_key,dispositioned=dispositioned) >= row.max_concurrency:
         raise Held("concurrency_busy")
 
 
-async def record_failure(db, provider, account_key, status, now, *, delay=60, accounting_unknown=False):
+AUTH_RETRY = 3600
+OUTAGE_RETRY = 300
+
+
+async def record_failure(db, provider, account_key, status, now, *, delay=60):
+    """Wait before asking this provider again. It always ends by itself."""
     row = await account_control(db, provider, account_key)
     if status in (401, 403):
-        row.hold = "provider_auth_failed"
+        # A refused key: asked again every hour, so a replaced key just works.
+        row.cooldown_until = max(row.cooldown_until, now + AUTH_RETRY)
+    elif status and status >= 500:
+        row.cooldown_until = max(row.cooldown_until, now + OUTAGE_RETRY)
     elif status == 429:
         row.cooldown_until = max(row.cooldown_until, now + max(60, min(86400, delay)))
-    elif accounting_unknown:
-        row.hold = "accounting_attention"
     row.revision += 1
 
-
-async def reset_provider(db, provider, account_key, expected_revision, actor, reason):
-    row = await account_control(db, provider, account_key)
-    if row.revision != expected_revision:
-        raise Conflict("Provider controls changed. Reload before resetting.")
-    for model in (ProviderAttempt, RecapProviderAttempt):
-        if await db.scalar(select(model.id).where(model.provider == provider, model.account_key == account_key,
-                model.state.in_(("dispatching", "unknown", "abandoned"))).limit(1)):
-            raise Held("provider_outcome_unknown")
-    before = data(row)
-    row.hold, row.cooldown_until = "", 0
-    row.revision += 1
-    audit(db, actor, "provider_reset", provider + ":" + account_key, reason, before, data(row))
-    return data(row)

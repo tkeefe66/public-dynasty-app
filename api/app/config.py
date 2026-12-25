@@ -42,6 +42,10 @@ class Settings(BaseSettings):
     recap_restore_epoch: str = ""
     recap_restore_evidence_digest: str = ""
     # Exact approved voice stays in protected configuration, never a fixture ID.
+    # Weekly videos are off everywhere until written recaps have run cleanly for
+    # a while (owner decision 2026-12-25). Nothing about them is prepared or
+    # bought while this is False; published videos stay watchable.
+    videos_enabled: bool = False
     # League names (comma separated) that get a weekly video; every other league gets none.
     video_leagues: str = "Rico's Roughnecks"
     elevenlabs_voice_id: str = ""
@@ -80,10 +84,10 @@ class Settings(BaseSettings):
     # Cap on how many leagues one user can import (cost lever — each new league
     # is a first-importer-pays cold build).
     max_leagues_per_user: int = 10
-    # Global LLM spend ceiling per calendar month (USD). When month-to-date
-    # spend reaches this, refreshes still run but skip all LLM generation
-    # (stories/blurbs), reusing cached prose. 0 = no cap.
-    llm_monthly_budget_usd: float = 0.0
+    # The one spending limit: all AI and voice costs per calendar month (USD).
+    # At the limit data still refreshes and saved writing stays; new writing
+    # waits for the next month. 0 = no limit. An admin can change it in the app.
+    llm_monthly_budget_usd: float = 50.0
     # Default per-user/route rate limits (slowapi).
     rate_limit_default: str = "120/minute"
     rate_limit_discovery: str = "15/minute"

@@ -15,13 +15,13 @@ def test_completed_refresh_churn_does_not_reset_stall_detection():
 
 def test_episode_hold_is_actionable_even_when_refresh_succeeded():
     episode = SimpleNamespace(episode_id='episode', lifecycle='correction',
-        hold='recap_dependency_changed', facts_digest='facts', eligible_at=50,
+        hold='source_error', facts_digest='facts', eligible_at=50,
         stable_since=1)
     result = workflow_evidence(job('import'), episode, 100)
     assert result['status'] == 'help'
-    assert result['reason'] == 'recap_dependency_changed'
+    assert result['reason'] == 'source_error'
     assert not result['recoverable']
-    assert 'earlier' in result['action']
+    assert 'checks it again by itself' in result['action']
 
 
 def test_legitimate_stability_wait_has_next_useful_check():
@@ -51,4 +51,3 @@ def test_a_hold_before_the_release_time_is_waiting_not_help():
     assert result['status'] == 'waiting' and result['gate'] == 5000
     due = workflow_evidence(job('import'), held(eligible_at=5000), 5001)
     assert due['status'] == 'help' and due['confirm'] is True
-    assert workflow_evidence(job('import'), held(eligible_at=5000, hold='recap_dependency_changed'), 100)['status'] == 'help'

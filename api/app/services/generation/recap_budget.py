@@ -2,31 +2,28 @@
 
 ProviderAttempt remains the receipt of record. Linked allocations replace its
 contribution in totals, never add a second charge. Unknown exposure survives
-worker cancellation and carries into every later admission window.
+worker cancellation; a request whose answer was lost counts at its ceiling in
+the month it was sent. The app-wide monthly limit is the only limit.
 """
 import json
+import logging
 import time
 from datetime import UTC, datetime
 from decimal import Decimal, ROUND_CEILING
 from zoneinfo import ZoneInfo
 
-from pydantic import Field
-from sqlalchemy import func, select
+from sqlalchemy import select
 
 from app.repositories.app_settings import get_monthly_budget
 from app.services.generation.models import GenerationOperation, LeagueSeries, ProviderAttempt
-from app.services.generation.policy import StrictModel
 from app.services.generation.recap_models import RecapBudgetAllocation, RecapBudgetPlan, RecapBudgetPolicy, RecapProviderAttempt
 from app.services.generation.store import Conflict, Held, audit, digest, dump, lock_control
 
 SAFE_INTEGER = 9_007_199_254_740_991
+# What a request counts for when neither its cost nor its ceiling is known.
+UNKNOWN_CHARGE = 1_000_000
 
-
-class RecapCaps(StrictModel):
-    video_episode_microusd: int = Field(default=3_000_000, gt=0, le=SAFE_INTEGER)
-    video_month_microusd: int = Field(default=15_000_000, gt=0, le=SAFE_INTEGER)
-    combined_episode_microusd: int = Field(default=5_000_000, gt=0, le=SAFE_INTEGER)
-    combined_month_microusd: int = Field(default=25_000_000, gt=0, le=SAFE_INTEGER)
+log = logging.getLogger(__name__)
 
 
 class UnknownSeries(ValueError):
@@ -35,14 +32,6 @@ class UnknownSeries(ValueError):
 
 class InvalidBudgetRequest(ValueError):
     """Only client input errors map to 422; persisted corruption remains a 500."""
-
-
-class Overcommitted(Conflict):
-    def __init__(self, caps, affected):
-        message = "Limits are below committed obligations; acknowledge_overcommitted is required"
-        super().__init__(message)
-        self.detail = dict(code="recap_budget_overcommitted", message=message,
-            acknowledgment_required=True, proposed_caps=caps, affected=affected)
 
 
 def remaining_microusd(cap: int, known: int, reserved: int) -> int:
@@ -80,10 +69,6 @@ async def _policy_lock(db, series_id):
     return await db.scalar(select(RecapBudgetPolicy).where(
         RecapBudgetPolicy.series_id == series_id).with_for_update()
         .execution_options(populate_existing=True))
-
-
-def _caps(row):
-    return RecapCaps.model_validate(json.loads(row.caps_json)) if row else RecapCaps()
 
 
 async def _obligations(db):
@@ -153,13 +138,19 @@ async def _obligations(db):
                 known=a.cost_microusd or 0, reserved=0, unknown=a.cost_microusd is None,
                 outcome_unknown=unresolved_outcome(a), unbounded=a.cost_microusd is None,
                 attempt_id=a.id, state=a.state))
+    for row in result:
+        if row["unbounded"]:
+            row["reserved"] = max(row["reserved"], UNKNOWN_CHARGE)
     return result
 
 
 def _balance(rows, cap, current_month=None, *, app=False):
     key = "app_month" if app else "month"
     current = [r for r in rows if current_month is None or r[key] == current_month]
-    carry = sum(r["reserved"] for r in rows if current_month is not None and r[key] < current_month)
+    # Money set aside for a request not sent yet still counts next month. A sent
+    # one belongs to the month it was sent in, even if its answer was lost.
+    carry = sum(r["reserved"] for r in rows if current_month is not None and r[key] < current_month
+                and not (app and r.get("attempt_id")))
     known = sum(r["known"] for r in current)
     reserved = sum(r["reserved"] for r in current)
     unknown = sum(r["unknown"] for r in rows)
@@ -172,19 +163,6 @@ def _balance(rows, cap, current_month=None, *, app=False):
         unknown_count=unknown, unbounded_unknown_count=unbounded,
         remaining_microusd=None if unbounded or cap is None else remaining_microusd(cap, known, reserved + carry),
         overcommitted=cap is not None and known + reserved + carry > cap)
-
-
-def _balances(rows, series_id, episode_id, caps, now):
-    relevant = [r for r in rows if r["series"] == series_id and r["category"] in ("video", "written")]
-    result = {}
-    for key, cap in caps.model_dump().items():
-        subset = [r for r in relevant if not key.startswith("video") or r["category"] == "video"]
-        if "episode" in key:
-            result[key] = (_balance([r for r in subset if r["episode"] == episode_id], cap)
-                           if episode_id else None)
-        else:
-            result[key] = _balance(subset, cap, month_key(now))
-    return result
 
 
 async def _app_balance(db, rows, now):
@@ -201,84 +179,15 @@ async def _app_balance(db, rows, now):
     balance["known_microusd"] += legacy
     if cap is not None:
         committed = balance["known_microusd"] + balance["reserved_microusd"] + balance["carry_forward_microusd"]
-        balance["remaining_microusd"] = None if balance["unbounded_unknown_count"] else max(0, cap - committed)
+        balance["remaining_microusd"] = max(0, cap - committed)
         balance["overcommitted"] = committed > cap
     return {"month_microusd": cap, "balance": balance}
 
 
-async def get_budget_view(db, series_id: str, episode_id: str | None, now: int) -> dict:
-    if not await db.get(LeagueSeries, series_id):
-        raise UnknownSeries("League series not found")
-    row = await db.get(RecapBudgetPolicy, series_id)
-    caps = _caps(row)
-    rows = await _obligations(db)
-    uncertain = any(r["series"] == series_id and r["category"] != "managed" and
-                    (r["unbounded"] or r["episode"] is None) for r in rows)
-    from app.services.generation.models import LeagueSeason
-    from app.services.recap_video.qualification import qualification_status
-    season = await db.scalar(select(func.max(LeagueSeason.season)).where(LeagueSeason.series_id == series_id))
-    qualification = await qualification_status(db, series_id, season or 0)
-    return {"series_id": series_id, "revision": row.revision if row else 0,
-        "caps": caps.model_dump(), "episode_id": episode_id,
-        "month_key": month_key(now),
-        "balances": _balances(rows, series_id, episode_id, caps, now),
-        "app_limit": await _app_balance(db, rows, now),
-        "media_automation_enabled": qualification['automatic'],
-        "enforcement_state": {"active": True, "reason": "historical_accounting_attention" if uncertain else ""}}
-
-
-async def save_caps(db, series_id: str, caps: RecapCaps, expected_revision: int,
-                    actor_id: str, reason: str, acknowledge_overcommitted: bool) -> dict:
-    if not reason.strip():
-        raise InvalidBudgetRequest("An audit reason is required")
-    if not await db.get(LeagueSeries, series_id):
-        raise UnknownSeries("League series not found")
-    await lock_control(db)
-    row = await _policy_lock(db, series_id)
-    revision = row.revision if row else 0
-    if revision != expected_revision:
-        raise Conflict("Recap limits changed. Reload the saved values before saving.")
-    before = {"revision": revision, "caps": json.loads(row.caps_json) if row else RecapCaps().model_dump()}
-    now = int(time.time())
-    obligations = await _obligations(db)
-    episodes = {r["episode"] for r in obligations if r["series"] == series_id}
-    affected = []
-    for episode in sorted(episodes - {None}) + [None]:
-        for scope, balance in _balances(obligations, series_id, episode, caps, now).items():
-            if balance and balance["overcommitted"] and (("episode" in scope) == (episode is not None)):
-                affected.append(dict(scope=scope, episode_id=episode, **balance))
-    if affected and not acknowledge_overcommitted:
-        raise Overcommitted(caps.model_dump(), affected)
-    if row is None:
-        row = RecapBudgetPolicy(series_id=series_id, revision=1, caps_json=dump(caps.model_dump()), updated_at=now)
-        db.add(row)
-    else:
-        row.revision += 1
-        row.caps_json = dump(caps.model_dump())
-        row.updated_at = now
-    audit(db, actor_id, "recap_caps_saved", series_id, reason, before,
-        {"revision": row.revision, "caps": caps.model_dump(),
-         "acknowledge_overcommitted": acknowledge_overcommitted})
-    await db.flush()
-    return await get_budget_view(db, series_id, None, now)
-
-
-def _check_balances(rows, series_id, episode_id, caps, now):
-    if any(r["series"] == series_id and r["category"] != "managed" and
-           (r["unbounded"] or r["episode"] is None) for r in rows):
-        raise Held("recap_historical_accounting_unknown")
-    for key, value in _balances(rows, series_id, episode_id, caps, now).items():
-        if value and value["overcommitted"]:
-            raise Held("recap_budget_" + key.removesuffix("_microusd"))
-
-
 async def _check_app(db, rows, now):
     app = await _app_balance(db, rows, now)
-    if app["month_microusd"] is not None:
-        if app["balance"]["unbounded_unknown_count"]:
-            raise Held("legacy_budget_accounting_unknown")
-        if app["balance"]["overcommitted"]:
-            raise Held("legacy_budget_reached")
+    if app["month_microusd"] is not None and app["balance"]["overcommitted"]:
+        raise Held("monthly_limit_reached")
 
 
 async def reserve_plan(db, episode_id: str, series_id: str, plan_key: str,
@@ -289,20 +198,17 @@ async def reserve_plan(db, episode_id: str, series_id: str, plan_key: str,
 async def require_episode_budget(db, episode_id, series_id, now, *, dispositioned=frozenset()):
     """Recheck current caps and independent outcome uncertainty before each send."""
     await lock_control(db)
-    policy = await _policy_lock(db, series_id)
     rows = await _obligations(db)
-    _check_balances(rows, series_id, episode_id, _caps(policy), now)
     if any(r["episode"] == episode_id and (r["unknown"] or r["outcome_unknown"])
             and r['attempt_id'] not in dispositioned for r in rows):
         raise Held("recap_provider_outcome_unknown")
     await _check_app(db, rows, now)
 
 
-async def _reserve(db, episode_id, series_id, plan_key, allocations, now, *, managed=False, allow_bounded_unknown=False):
+async def _reserve(db, episode_id, series_id, plan_key, allocations, now, *, managed=False):
     await lock_control(db)
     if not await db.get(LeagueSeries, series_id):
         raise UnknownSeries("League series not found")
-    policy = await _policy_lock(db, series_id)
     keys = set()
     for a in allocations:
         if (set(a) != {"key", "category", "max_microusd", "rate_snapshot", "operation_id"}
@@ -325,14 +231,12 @@ async def _reserve(db, episode_id, series_id, plan_key, allocations, now, *, man
     if not managed:
         await backfill_written(db, series_id)
     rows = await _obligations(db)
-    if any(r["episode"] == episode_id and (r["unknown"] or r["outcome_unknown"])
-            and (not allow_bounded_unknown or r['unbounded']) for r in rows):
+    if any(a["category"] == "video" for a in allocations) and any(
+            r["episode"] == episode_id and (r["unknown"] or r["outcome_unknown"]) for r in rows):
         raise Held("recap_provider_outcome_unknown")
     proposed = rows + [dict(series=series_id, episode=episode_id, category=a["category"],
         known=0, reserved=a["max_microusd"], month=month_key(now), app_month=month_key(now, UTC),
         unknown=False, unbounded=False) for a in allocations]
-    if not managed:
-        _check_balances(proposed, series_id, episode_id, _caps(policy), now)
     await _check_app(db, proposed, now)
     plan = RecapBudgetPlan(episode_id=episode_id, series_id=series_id, plan_key=plan_key,
         digest=fingerprint, created_at=now)
@@ -350,7 +254,7 @@ async def _reserve(db, episode_id, series_id, plan_key, allocations, now, *, man
 
 
 async def settle_allocation(db, allocation_id: str, actual_microusd: int | None, evidence: dict) -> None:
-    control = await lock_control(db)
+    await lock_control(db)
     row = await db.get(RecapBudgetAllocation, allocation_id)
     if not row:
         raise InvalidBudgetRequest("Budget allocation not found")
@@ -378,15 +282,19 @@ async def settle_allocation(db, allocation_id: str, actual_microusd: int | None,
             attempt = await db.get(RecapProviderAttempt, row.attempt_id) if row.attempt_id else None
             if not attempt and row.attempt_id:
                 attempt = await db.get(ProviderAttempt, row.attempt_id)
-            if attempt:
-                from app.services.generation.provider_control import account_control
-                account = await account_control(db, attempt.provider, attempt.account_key)
-                account.hold = "reservation_exceeded"
-            else:
-                control.hold = "reservation_exceeded"
+            log.warning("request cost more than was set aside allocation=%s attempt=%s cost=%s reserved=%s",
+                        allocation_id, getattr(attempt, "id", ""), actual_microusd, row.max_microusd)
     audit(db, "accounting", "budget_settled", allocation_id, "Provider evidence reconciled",
         after={"actual_microusd": actual_microusd, "state": row.state, "evidence": evidence})
     await db.flush()
+
+
+async def reopen_allocation(db, attempt_id: str):
+    """Reserve the money again for a request the provider refused at no charge."""
+    row = await db.scalar(select(RecapBudgetAllocation).where(RecapBudgetAllocation.attempt_id == attempt_id))
+    if row and not row.actual_microusd:
+        row.attempt_id, row.actual_microusd = None, None
+        row.outstanding_microusd, row.state = row.max_microusd, "reserved"
 
 
 async def release_unsubmitted(db, operation_id: str, reason: str):
@@ -448,7 +356,6 @@ async def admit_provider_allocation(db, job, stage, request, saved, current, now
     """Called inside the gateway's global lock immediately before durable dispatch."""
     from app.services.generation.accounting import BOUND_VERSION, WRAPPER_TOKEN_ALLOWANCE, bounded_plan, pricing, request_ceiling
     await lock_control(db)
-    policy = await _policy_lock(db, job.series_id)
     maximum = request_ceiling(request, pricing(request["model"]))
     recap = job.feature in ("analyst", "recap_video")
     episode = operation_episode(job) if recap else "managed:" + job.id
@@ -470,10 +377,7 @@ async def admit_provider_allocation(db, job, stage, request, saved, current, now
                 max_output_tokens=request["max_tokens"], wrapper_tokens=WRAPPER_TOKEN_ALLOWANCE)
             allocations = [dict(key=str(stage), category="managed", operation_id=job.id,
                 max_microusd=maximum, rate_snapshot=rate)]
-        from app.services.generation.analyst_review_recovery import dispositioned
-        approved_unknown = await dispositioned(db, job) if job.feature == "analyst" else set()
-        plan_id = await _reserve(db, episode, job.series_id, plan_key, allocations, now, managed=not recap,
-                                 allow_bounded_unknown=bool(approved_unknown))
+        plan_id = await _reserve(db, episode, job.series_id, plan_key, allocations, now, managed=not recap)
     else:
         plan_id = plan.id
     if job.feature == 'recap_video':
@@ -495,13 +399,9 @@ async def admit_provider_allocation(db, job, stage, request, saved, current, now
             or request["model"] != snapshot["model"] or maximum > row.max_microusd):
         raise Held("request_exceeds_reservation")
     obligations = await _obligations(db)
-    if recap:
-        _check_balances(obligations, job.series_id, episode, _caps(policy), now)
-        from app.services.generation.analyst_review_recovery import dispositioned
-        approved_unknown = await dispositioned(db, job) if job.feature == "analyst" else set()
-        if any(r["episode"] == episode and (r["unknown"] or r["outcome_unknown"])
-               and (r.get("attempt_id") not in approved_unknown or r["unbounded"]) for r in obligations):
-            raise Held("recap_provider_outcome_unknown")
+    if job.feature == "recap_video" and any(
+            r["episode"] == episode and (r["unknown"] or r["outcome_unknown"]) for r in obligations):
+        raise Held("recap_provider_outcome_unknown")
     await _check_app(db, obligations, now)
     return row
 
@@ -516,41 +416,10 @@ async def settle_attempt(db, attempt, evidence):
 async def bind_dispatch_allocation(db, allocation, attempt):
     """Move carried exposure into the actual dispatch windows under admission locks."""
     await lock_control(db)
-    plan = await db.get(RecapBudgetPlan, allocation.plan_id)
-    policy = await _policy_lock(db, plan.series_id)
     # Capture after lock acquisition, never before a month-end lock wait.
     now = int(time.time())
     attempt.created_at = now
     allocation.attempt_id = attempt.id
     await db.flush()
     rows = await _obligations(db)
-    if allocation.category != 'managed':
-        _check_balances(rows, plan.series_id, plan.episode_id, _caps(policy), now)
     await _check_app(db, rows, now)
-
-
-async def reconcile_allocation(db, allocation_id, actual_microusd, evidence, actor_id, reason):
-    """Explicit financial evidence resolves exposure, never invents generated content."""
-    if not actor_id or not reason.strip() or not evidence or actual_microusd is None:
-        raise InvalidBudgetRequest("Financial reconciliation requires actor, reason, amount and evidence")
-    await lock_control(db)
-    row = await db.get(RecapBudgetAllocation, allocation_id)
-    if row is None:
-        raise InvalidBudgetRequest("Budget allocation not found")
-    attempt = None
-    if row.attempt_id:
-        attempt = await db.get(ProviderAttempt, row.attempt_id) or await db.get(RecapProviderAttempt, row.attempt_id)
-        if attempt is None:
-            raise Held("budget_attempt_missing")
-        if attempt.cost_microusd is not None and attempt.cost_microusd != actual_microusd:
-            raise Conflict("Financial reconciliation contradicts saved provider usage")
-    await settle_allocation(db, allocation_id, actual_microusd,
-        {"financial_reconciliation": evidence, "actor_id": actor_id, "reason": reason})
-    if attempt is not None:
-        if attempt.cost_microusd is None:
-            attempt.cost_microusd = actual_microusd
-            if isinstance(attempt, ProviderAttempt):
-                attempt.usage_state = "financially_reconciled"
-    audit(db, actor_id, "budget_financial_reconciliation", allocation_id, reason,
-        after={"actual_microusd": actual_microusd, "evidence": evidence})
-    await db.flush()

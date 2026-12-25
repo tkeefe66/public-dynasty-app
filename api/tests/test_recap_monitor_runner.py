@@ -150,7 +150,6 @@ async def test_completed_previous_week_is_rechecked_after_rollover(maker, monkey
     monkeypatch.setattr(source, 'publication_proof', proof)
     monkeypatch.setattr(source, 'video_evidence', video_proof, raising=False)
     monkeypatch.setattr(source, 'job_evidence', forbidden)
-    monkeypatch.setattr(source, 'get_budget_view', forbidden)
     now = int(datetime.fromisoformat('2026-11-02T22:30:00-07:00').timestamp())
     previous = {'series:2026:7': dict(series_id='series', season=2026, status='complete',
                 recovery_attempts=2, period={'period_id': '7', 'week': 7, 'nfl_weeks': [7]})}

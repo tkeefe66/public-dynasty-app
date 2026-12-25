@@ -71,23 +71,6 @@ async def test_readiness_never_retries_paid_work(maker, activity):
 
 
 @pytest.mark.asyncio
-async def test_exhausted_recovery_email_retains_actual_job_cause(maker):
-    from app.services.recap_monitor.recovery import recover
-    from app.services.recap_monitor.mail import message
-    await seed_refresh(maker, kind="analyst_refresh")
-    async with maker.begin() as db:
-        job = await db.get(GenerationOperation, "job")
-        job.reason = "results_not_ready"
-        result = await recover(db, dict(job_id="job", league_id=job.league_id,
-            recovery_attempts=2, week=7), job.actor_id, stamp())
-        assert result["job_reason"] == "results_not_ready"
-        payload = message(result, "owner@example.test", "recaps@example.test")
-        assert "Week 7 results are incomplete" in payload["text"]
-        assert "Week 7 results are incomplete" in payload["html"]
-        assert "additional calls require" not in payload["text"]
-
-
-@pytest.mark.asyncio
 async def test_readiness_wait_does_not_block_another_yahoo_league(maker):
     from app.services.generation.commands import claim_operation
     await seed_refresh(maker, kind="analyst_refresh", state="queued")
@@ -99,16 +82,3 @@ async def test_readiness_wait_does_not_block_another_yahoo_league(maker):
     async with maker.begin() as db:
         claimed = await claim_operation(db, "worker")
         assert claimed is not None and claimed.id == "other"
-
-
-@pytest.mark.asyncio
-async def test_readiness_wait_preserves_recovery_allowance(maker):
-    from app.services.recap_monitor.recovery import recover
-    await seed_refresh(maker, kind="analyst_refresh", state="queued")
-    async with maker.begin() as db:
-        job = await db.get(GenerationOperation, "job")
-        job.reason, job.next_attempt_at = "results_not_ready", stamp() + 900
-        out = await recover(db, dict(job_id="job", league_id=job.league_id,
-            recovery_attempts=2), job.actor_id, stamp())
-        assert out["status"] == "waiting" and out["gate"] == job.next_attempt_at
-        assert out["recovery_attempts"] == 2 and not out["recoverable"]

@@ -1,13 +1,10 @@
 """Mutation targets: coverage deletion, 3600 boundary, original precision, rollover."""
-import copy
-import json
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import pytest
 from sqlalchemy import select
 
-from app.services.generation.store import dump
 
 
 @pytest.fixture(autouse=True)
@@ -251,50 +248,6 @@ def test_nonplaying_bracket_status_conflicts_with_current_pairing(status):
     assert result["participant_error"] == "pairing_conflict"
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("feature,change,code", [
-    ("recap_video", {"mode": "disabled"}, "recap_workflow_disabled"),
-    ("recap_video", {"paused": True}, "recap_feature_paused"),
-    ("analyst", {"paused": True}, "recap_feature_paused"),
-    ("analyst", {"mode": "disabled"}, "recap_feature_paused"),
-    ("analyst", {"mode": "manual"}, "manual_approval_required"),
-    ("recap_video", {"mode": "manual"}, "manual_approval_required"),
-])
-async def test_feature_restriction_then_rollover_cannot_mint_admission(maker, enabled_workflow, feature, change, code):
-    from app.services.recap_video.contracts import EpisodeKey
-    from app.services.recap_video.readiness import observe_period, competitive_digest
-    from app.services.generation.recap_models import RecapEpisode
-    from app.services.generation.models import LeagueSeason
-    from app.services.generation.planner import automatic_eligibility
-    from app.services.generation.commands import authorize_candidate
-    from app.services.generation.models import GenerationCandidate, ProviderAttempt
-    from app.services.generation.store import Held
-    from tests.test_generation_gateway import seed_job
-    await seed_job(maker)
-    enabled_workflow[feature].update(change)
-    async with maker.begin() as db:
-        season = await db.get(LeagueSeason, "synthetic")
-        season.latest_week = 4
-        key, s = EpisodeKey("series", 2026, "4"), snapshot()
-        ident = await observe_period(db, key, s, 1000)
-        await observe_period(db, key, s, 4600)
-        row = await db.get(RecapEpisode, ident)
-        assert row.admitted_at == 0 and row.hold == code
-        season.latest_week = 5
-        enabled_workflow[feature].update(mode="automatic", paused=False)
-        await observe_period(db, key, {**s, "current_period_id": "5"}, 5500)
-        assert row.admitted_at == 0 and row.hold == "historical_approval_required"
-        assert await automatic_eligibility(db, season, "analyst", {
-            "season": 2026, "week": 4, "recap_facts_digest": competitive_digest(s)}, 5500) == "historical_approval_required"
-        db.add(GenerationCandidate(key="recap", series_id="series", league_id="synthetic", feature="analyst",
-            subject="recap", event="2026:week:04", digest="request", payload_json=dump({
-                "season": 2026, "week": 4, "recap_facts_digest": competitive_digest(s)})))
-        with pytest.raises(Held, match="historical_approval_required"):
-            await authorize_candidate(db, "recap", actor_id="owner", actor_kind="scheduler",
-                reason="Rollover is not approval", authorization_key="rollover")
-        assert not list((await db.scalars(select(ProviderAttempt))).all())
-
-
 def test_delayed_wednesday_game_does_not_move_release_to_next_tuesday():
     from app.services.recap_video.periods import period_release
     expected = [{"week": 4, "gameday": "2026-10-11"}, {"week": 4, "gameday": "2026-10-14"}]
@@ -302,27 +255,7 @@ def test_delayed_wednesday_game_does_not_move_release_to_next_tuesday():
 
 
 @pytest.mark.asyncio
-async def test_disabled_workflow_observations_never_admit(maker, monkeypatch):
-    from app.services.recap_video.readiness import observe_period
-    from app.services.recap_video.contracts import EpisodeKey
-    from app.services.generation.recap_models import RecapEpisode
-    from app.services.generation.models import LeagueSeason
-    from tests.test_generation_gateway import seed_job
-    async def disabled(*args):
-        return False
-    monkeypatch.setattr("app.services.recap_video.readiness.workflow_enabled", disabled)
-    await seed_job(maker)
-    async with maker.begin() as db:
-        (await db.get(LeagueSeason, "synthetic")).latest_week = 4
-        key = EpisodeKey("series", 2026, "4")
-        ident = await observe_period(db, key, snapshot(), 1000)
-        await observe_period(db, key, snapshot(), 4600)
-        row = await db.get(RecapEpisode, ident)
-        assert row.admitted_at == 0 and row.hold == "recap_workflow_disabled"
-
-
-@pytest.mark.asyncio
-async def test_free_history_or_paused_workflow_cannot_mint_admission(maker):
+async def test_a_week_that_settled_while_writing_was_off_is_written_once_it_is_on(maker):
     from app.services.recap_video.contracts import EpisodeKey
     from app.services.recap_video.readiness import observe_period
     from app.services.generation.recap_models import RecapEpisode
@@ -340,7 +273,7 @@ async def test_free_history_or_paused_workflow_cannot_mint_admission(maker):
         (await db.get(GenerationControl, "global")).hold = ""
         s = {**snapshot(), "current_period_id": "5"}
         await observe_period(db, EpisodeKey("series", 2026, "4"), s, 5500)
-        assert row.admitted_at == 0 and row.hold == "historical_approval_required"
+        assert row.admitted_at == 5500 and row.hold == ""
 
 
 @pytest.mark.asyncio
@@ -374,7 +307,7 @@ async def test_immutable_observations_stability_and_rollover(maker):
         assert (await db.get(RecapEpisode, ident)).lifecycle == "ready"
         other = {**s, "week": 3, "period_id": "3"}
         other_id = await observe_period(db, EpisodeKey("series", 2026, "3"), other, 5500)
-        assert (await db.get(RecapEpisode, other_id)).hold == "historical_approval_required"
+        assert (await db.get(RecapEpisode, other_id)).hold == "past_season"
         for oid, content in before.items():
             assert (await db.get(RecapObservation, oid)).snapshot_json == content
         s["observed_games"] = []
@@ -383,31 +316,21 @@ async def test_immutable_observations_stability_and_rollover(maker):
 
 
 @pytest.mark.asyncio
-async def test_an_earlier_week_is_admitted_without_approval_only_while_the_monthly_limit_has_room(maker, enabled_workflow):
-    # Mutation: admit with no limit set, or keep asking once the owner set one.
-    from app.repositories.app_settings import set_monthly_budget
-    from app.services.generation import planner
+async def test_an_earlier_week_of_this_season_is_ready_without_approval(maker):
+    # Mutation: hold every week but the latest one until somebody presses a button.
     from app.services.generation.models import LeagueSeason
     from app.services.generation.recap_models import RecapEpisode
     from app.services.recap_video.contracts import EpisodeKey
     from app.services.recap_video.readiness import observe_period
     from tests.test_generation_gateway import seed_job
     await seed_job(maker)
-    planner._history_memo.clear()
     async with maker.begin() as db:
         (await db.get(LeagueSeason, "synthetic")).latest_week = 5
         key, s = EpisodeKey("series", 2026, "4"), {**snapshot(), "current_period_id": "5"}
         ident = await observe_period(db, key, s, 1000)
         await observe_period(db, key, s, 4600)
         row = await db.get(RecapEpisode, ident)
-        assert row.admitted_at == 0 and row.hold == "historical_approval_required"
-        await set_monthly_budget(db, 50.0)
-    planner._history_memo.clear()
-    async with maker.begin() as db:
-        await observe_period(db, key, s, 8200)
-        row = await db.get(RecapEpisode, ident)
-        assert row.admitted_at == 8200 and (row.lifecycle, row.hold) == ("ready", "")
-    planner._history_memo.clear()
+        assert row.admitted_at == 4600 and (row.lifecycle, row.hold) == ("ready", "")
 
 
 def test_a_yahoo_not_active_slot_is_a_bench_slot_and_unknown_slots_are_named(caplog):

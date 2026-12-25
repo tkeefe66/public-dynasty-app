@@ -140,20 +140,14 @@ async def bind_delivered_article(db, episode):
 
 
 async def _article_facts_current(db, episode, article):
-    """Was this article written from what the episode now records?
-
-    The two digests are compared first. They also differ when only something the
-    article never used has moved (a schedule label, a bench score), and nobody
-    rewrites a correct article for that, so the inputs themselves are compared.
-    """
+    """Does this article still name the right winners for its week?"""
     import json
     if json.loads(article.facts_json).get("recap_facts_digest") == episode.facts_digest:
         return True
-    from app.services.recap_video.text_authority import current_source, text_source_digest
-    payload = json.loads(article.payload_json)
-    original = (payload.get("facts") or {}).get("source_snapshot")
-    return bool(original and text_source_digest(payload, original)
-                == text_source_digest(payload, await current_source(db, episode)))
+    from app.services.recap_video.readiness import result_digest
+    from app.services.recap_video.text_authority import current_source
+    original = (json.loads(article.payload_json).get("facts") or {}).get("source_snapshot")
+    return bool(original and result_digest(original) == result_digest(await current_source(db, episode, last_valid=True)))
 
 
 async def _published_article(db, episode):

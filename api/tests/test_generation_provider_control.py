@@ -11,33 +11,12 @@ async def test_provider_accounts_fail_independently(maker):
     async with maker.begin() as db:
         await account_control(db, "elevenlabs", "voice")
         await record_failure(db, "elevenlabs", "voice", 401, 100)
-        with pytest.raises(Held, match="provider_auth_failed"):
+        with pytest.raises(Held, match="provider_cooldown"):
             await require_provider_ready(db, "elevenlabs", "voice", 100)
         await require_provider_ready(db, "anthropic", "primary", 100)
         await require_provider_ready(db, "elevenlabs", "other", 100)
-
-
-@pytest.mark.asyncio
-async def test_legacy_hold_migrates_without_loss_and_reset_is_scoped(maker):
-    # Mutation: discard legacy hold; one provider's uncertainty prevents unrelated reset.
-    from app.services.generation.provider_control import account_control, reset_provider
-    from app.services.generation.models import GenerationControl, GenerationAudit, ProviderAttempt
-    from sqlalchemy import select
-    from tests.test_generation_gateway import seed_job
-    await seed_job(maker)
-    async with maker.begin() as db:
-        control = await db.get(GenerationControl, "global")
-        control.provider_hold, control.cooldown_until = "provider_auth_failed", 999
-        account = await account_control(db, "anthropic", "primary")
-        assert account.hold == "provider_auth_failed" and account.cooldown_until == 999
-        assert control.provider_hold == "" and control.cooldown_until == 0
-        db.add(ProviderAttempt(operation_id="job", stage=1, generation=1, request_digest="x", request_json="{}",
-            model="synthetic", provider="anthropic", account_key="primary", state="unknown"))
-        other = await account_control(db, "elevenlabs", "voice")
-        await reset_provider(db, "elevenlabs", "voice", other.revision, "owner", "Synthetic scoped recovery")
-        with pytest.raises(Held, match="provider_outcome_unknown"):
-            await reset_provider(db, "anthropic", "primary", account.revision, "owner", "Synthetic recovery")
-        assert await db.scalar(select(GenerationAudit.target).where(GenerationAudit.action == "provider_reset")) == "elevenlabs:voice"
+        # A refused key is asked again after an hour. Nobody has to reset it.
+        await require_provider_ready(db, "elevenlabs", "voice", 100 + 3600)
 
 
 @pytest.mark.asyncio

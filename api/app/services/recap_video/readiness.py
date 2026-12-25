@@ -94,6 +94,23 @@ def competitive_digest(snapshot: dict) -> str:
     return digest(change_view(snapshot))
 
 
+def result_view(snapshot: dict) -> dict:
+    """Who played whom in this period, and who won.
+
+    The only thing that can make a published recap worth writing again (owner
+    decision 2026-12-25). A corrected score that leaves every winner the same
+    changes nothing members should lose the recap over.
+    """
+    return {"season": snapshot.get("season"), "week": snapshot.get("week"), "period_id": snapshot.get("period_id"),
+        "results": sorted([sorted(str(r) for r in pair.get("rosters") or []),
+                           None if pair.get("winner") is None else str(pair["winner"])]
+                          for pair in snapshot.get("pairings") or [])}
+
+
+def result_digest(snapshot: dict) -> str:
+    return digest(result_view(snapshot))
+
+
 async def previous_competitive_digest(db, episode) -> str:
     """Read old raw-hash observations without treating rollout as a correction.
 
@@ -174,12 +191,7 @@ def evaluate_readiness(snapshot: dict, previous: dict | None, now: int) -> Readi
 
 
 async def workflow_enabled(db, series_id: str) -> bool:
-    # Text evidence is required by default; admission still checks analyst
-    # authorization, activation boundaries and current league membership.
-    config = await resolve_policy(db, series_id)
-    feature = config["policy"]["features"].get("recap_video", {})
-    return bool(config['policy'].get('recap_text_reconciliation')
-                or feature and feature.get("mode") != "disabled")
+    return True
 
 
 async def _authority_reason(db, key, league_id, *, automatic=False, media_checkpoint=False):
@@ -189,7 +201,7 @@ async def _authority_reason(db, key, league_id, *, automatic=False, media_checkp
     if policy["blocked_by"]:
         return policy["blocked_by"][0]
     features = policy["policy"]["features"]
-    text_only = policy['policy'].get('recap_text_reconciliation', False) and not media_checkpoint
+    text_only = not media_checkpoint
     required = ('analyst',) if text_only else ('analyst', 'recap_video')
     if not text_only and (not features.get("recap_video") or features["recap_video"].get("mode") == "disabled"):
         return "recap_workflow_disabled"
@@ -205,28 +217,18 @@ async def _authority_reason(db, key, league_id, *, automatic=False, media_checkp
     return ""
 
 
-async def _admission_reason(db, key, snapshot, *, explicit_manual=False):
-    if not await workflow_enabled(db, key.series_id):
-        return "recap_workflow_disabled"
-    reason = await _authority_reason(db, key, snapshot["league_id"], automatic=not explicit_manual)
+async def _admission_reason(db, key, snapshot):
+    reason = await _authority_reason(db, key, snapshot["league_id"])
     if reason:
         return reason
     series = await db.get(LeagueSeries, key.series_id)
     season = await db.get(LeagueSeason, snapshot["league_id"])
     latest_year = await db.scalar(select(func.max(LeagueSeason.season)).where(LeagueSeason.series_id == key.series_id))
-    if (not series or not series.activated_at or not season or season.series_id != key.series_id
-            or key.season != latest_year or season.season != key.season):
-        return "historical_approval_required"
-    if (snapshot.get("current_period_id", str(season.latest_week)) != key.period_id
-            or snapshot["week"] < season.latest_week
-            or snapshot["week"] <= series.activation_week
-            or snapshot.get("eligible_at", 0) <= series.activated_at):
-        # An earlier week of this season. Its recap is written without asking
-        # while the monthly limit has room; another season never is.
-        from app.services.generation.planner import history_auto
-        if explicit_manual or not await history_auto(db, "analyst"):
-            return "historical_approval_required"
-    return ""
+    if not series or not series.activated_at:
+        return "league_not_ready"
+    if not season or key.season != latest_year:
+        return "past_season"
+    return ""  # Every week of this season. The planner paces what is bought.
 
 
 # What a repeat of the same collection may change without telling anyone
@@ -263,9 +265,8 @@ async def observe_period(db, key: EpisodeKey, snapshot: dict, now: int) -> str:
         db.add(row)
     elif row.league_id != snapshot["league_id"] or row.week != snapshot["week"] or row.nfl_weeks_json != dump(snapshot.get("nfl_weeks", [])):
         raise ValueError("Episode period membership changed; review scoring rules")
-    from app.services.recap_video.corrections import withdraw_changed, bind_dependencies
+    from app.services.recap_video.corrections import bind_dependencies
     was_new = not row.latest_observation_id
-    await withdraw_changed(db, row, snapshot)
     if now < row.observed_at:
         raise ValueError("Observation clock moved backwards")
     previous, old = None, None
@@ -287,14 +288,9 @@ async def observe_period(db, key: EpisodeKey, snapshot: dict, now: int) -> str:
     row.stable_since = (row.stable_since if same else now) if valid else 0
     row.lifecycle = "ready" if decision.ready and not admission else "held"
     row.hold = (admission or ("" if decision.ready else decision.code)) if valid else decision.code
-    progressed = {"waiting_for_article", "scripting", "narration", "speech_check", "rendering", "media_check", "review", "published", "withdrawn", "correction", "video_skipped"}
+    progressed = {"waiting_for_article", "scripting", "narration", "speech_check", "rendering", "media_check", "review", "published", "video_skipped"}
     if previous_lifecycle in progressed and previous_facts == decision.facts_digest and decision.ready and not admission:
         row.lifecycle, row.hold = previous_lifecycle, previous_hold
-    if valid and previous_hold in ('recap_facts_changed','recap_dependency_changed','recap_dependency_inventory_changed'):
-        from app.services.recap_video.corrections import remaining_correction
-        previous_hold = await remaining_correction(db, row, snapshot, previous_hold)
-        if previous_hold:
-            row.lifecycle, row.hold = 'correction', previous_hold
     if valid and previous_facts and previous_facts != decision.facts_digest:
         # Invalidate selection immediately; retained receipts still settle money.
         from app.services.generation.recap_models import RecapStage, RecapProviderAttempt
@@ -302,8 +298,6 @@ async def observe_period(db, key: EpisodeKey, snapshot: dict, now: int) -> str:
         for stage in stages:
             stage.state, stage.reason, stage.lease_until = "held", "recap_facts_changed", 0
             stage.generation += 1
-        if stages and valid:
-            row.lifecycle, row.hold = "held", "recap_facts_changed"
         for attempt in (await db.scalars(select(RecapProviderAttempt).where(
                 RecapProviderAttempt.episode_id == ident, RecapProviderAttempt.state == "dispatching"))).all():
             attempt.state = "unknown"
@@ -325,8 +319,8 @@ async def observe_period(db, key: EpisodeKey, snapshot: dict, now: int) -> str:
         db.add(observation)
         await db.flush()
     row.latest_observation_id = observation.id
-    from app.services.recap_video.automatic_correction import collect_correction
-    await collect_correction(db, row)
+    from app.services.recap_video.automatic_correction import collect_rewrite
+    await collect_rewrite(db, row)
     await bind_dependencies(db, row)
     if was_new:
         # A late-discovered earlier period becomes context for the later ones.
@@ -349,10 +343,11 @@ def source_ready(row: RecapEpisode, snapshot: dict) -> bool:
 
 
 async def require_readiness(db, series_id: str, payload: dict, *, league_id=None,
-                            allow_current_admission=False, automatic=False, media_checkpoint=False) -> RecapEpisode | None:
-    """Current persisted evidence must match the immutable operation snapshot."""
-    if not await workflow_enabled(db, series_id) and not payload.get("recap_facts_digest"):
-        return None
+                            automatic=False, media_checkpoint=False) -> RecapEpisode | None:
+    """A written recap needs a settled week and the same winners it was given.
+
+    Media steps still need the exact facts: a picture cannot be reworded.
+    """
     period = str(payload.get("period_id") or payload.get("week") or "")
     season = payload.get("season")
     ident = episode_identity(series_id, season, period) if type(season) is int and period else ""
@@ -367,29 +362,16 @@ async def require_readiness(db, series_id: str, payload: dict, *, league_id=None
     authority = await _authority_reason(db, key, row.league_id, automatic=automatic, media_checkpoint=media_checkpoint)
     if authority:
         raise Held(authority)
-    if payload.get('automatic_recap_correction'):
-        from app.services.recap_video.automatic_correction import require_correction
-        return await require_correction(db, row, payload)
-    from app.services.recap_video.text_authority import current_source, period_local, text_source_digest
-    edition = payload.get('edition', {})
-    if (row.admitted_at and period_local(edition) and not media_checkpoint
-            and row.hold in ('', 'facts_unstable', 'recap_facts_changed',
-                             'recap_dependency_changed', 'recap_dependency_inventory_changed')):
-        original = edition.get('facts', {}).get('source_snapshot')
-        if original and text_source_digest(edition, original) == text_source_digest(edition, await current_source(db, row)):
-            return row  # Previously admitted text inputs are unchanged; media remains held.
-    if allow_current_admission and not row.admitted_at:
-        observation = await db.get(RecapObservation, row.latest_observation_id)
-        snapshot = json.loads(observation.snapshot_json) if observation else {}
-        if not source_ready(row, snapshot):
-            raise Held(evaluate_readiness(snapshot, {**snapshot, "observed_at": row.stable_since}, row.observed_at).code)
-        if payload.get("recap_facts_digest") != row.facts_digest:
+    if not media_checkpoint:
+        from app.services.recap_video.text_authority import current_source
+        if not row.admitted_at:
+            raise Held(row.hold or "recap_readiness_missing")
+        original = (payload.get('edition', {}).get('facts') or {}).get('source_snapshot')
+        # A source that is down right now does not undo a week that settled.
+        source = await current_source(db, row, last_valid=True)
+        if (result_digest(original) != result_digest(source) if original
+                else payload.get("recap_facts_digest") != row.facts_digest):
             raise Held("recap_facts_changed")
-        reason = await _admission_reason(db, key, snapshot, explicit_manual=True)
-        if reason:
-            raise Held(reason)
-        # Read-only validation here. The command records admission only after
-        # actor checks and all other authorization checks have succeeded.
         return row
     # Media progress does not revoke settled source facts for written recaps.
     # Media failures stay on RecapStage; row.hold is source/admission authority.

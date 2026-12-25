@@ -79,11 +79,11 @@ def test_unqualified_speed_stays_unknown(speed):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status,kind,extra,expected", [(400, "invalid_request_error", {}, 0),
-    (500, "api_error", {}, None), (400, "unknown_error", {}, None),
-    (500, "invalid_request_error", {}, None),
+    (500, "api_error", {}, 0), (400, "unknown_error", {}, None),
+    (500, "invalid_request_error", {}, 0),
     (400, "invalid_request_error", {"usage": {}}, None),
     (400, "invalid_request_error", {"content": []}, None)])
-async def test_rejected_request_cost_preserves_uncertain_server_errors(maker, status, kind, extra, expected):
+async def test_only_a_plain_error_answer_costs_nothing(maker, status, kind, extra, expected):
     # Mutation: all errors remain unknown, or all errors incorrectly become free.
     await seed_job(maker)
     async with maker.begin() as db:
@@ -99,14 +99,14 @@ async def test_rejected_request_cost_preserves_uncertain_server_errors(maker, st
     async with maker() as db:
         row = await db.get(ProviderAttempt, ident)
         assert row.cost_microusd == expected
-        assert row.state == ("rejected" if status == 400 else "unknown")
+        assert row.state == "rejected"
         if expected == 0:
             assert row.usage_state == "not_billed"
         assert await db.scalar(select(func.count()).select_from(GenerationOutbox)) == 0
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [200, 401, 429])
+@pytest.mark.parametrize("status", [401, 429])
 async def test_unsuccessful_reprice_does_not_repeat_provider_failure(maker, status):
     # Mutation: replaying unpriceable receipts resets holds/cooldowns and adds audit events.
     await seed_job(maker)

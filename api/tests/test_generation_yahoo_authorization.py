@@ -267,10 +267,11 @@ async def test_automatic_admission_renews_expired_selected_admin_grant(maker, mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["manual", "disabled"])
-async def test_automatic_admission_manual_modes_do_not_verify_or_queue(maker, monkeypatch, mode):
-    # Mutation: refresh provider authorization before enforcing the saved manual/disabled policy.
-    await seed_candidate(maker, mode=mode)
+async def test_automatic_admission_while_writing_is_off_does_not_verify_or_queue(maker, monkeypatch):
+    # Mutation: refresh provider authorization before looking at the app switch.
+    await seed_candidate(maker)
+    async with maker.begin() as db:
+        (await db.get(GenerationPolicy, "app")).value_json = dump({"paused": True})
     verified = verified_provider(monkeypatch)
     await admit_automatic(maker)
     assert verified == []

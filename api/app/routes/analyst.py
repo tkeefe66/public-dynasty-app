@@ -9,8 +9,9 @@ from app.db.session import get_db
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy import select
 from app.services.generation.recap_models import RecapEpisode
-from app.services.generation.store import Held, digest, resolve_policy
+from app.services.generation.store import Held, resolve_policy
 from app.services.recap_video import publication
+from app.services.recap_video.text_authority import automatic_withdrawal
 from app.services.analyst_store import AnalystSource, AnalystStore
 
 log = logging.getLogger(__name__)
@@ -56,7 +57,6 @@ class AnalystArchive(BaseModel):
 
 
 PENDING_MESSAGES = {
-    "correcting": "This recap is being checked against corrected scores. It returns here once the check is finished.",
     "settling": "The recap is written after every game in this period is final and the scores have settled.",
     "checking": "This recap is waiting for a check of the league's results.",
     "writing": "This recap is being written and reviewed.",
@@ -79,9 +79,6 @@ def _with_period(edition):
 
 
 def _pending_status(episode, paused):
-    if (episode.lifecycle in ("correction", "withdrawn") or episode.article_digest
-            or episode.hold.startswith(("recap_facts_changed", "recap_dependency"))):
-        return "correcting"
     if episode.hold in SETTLING or episode.lifecycle == "observing":
         return "settling"
     if paused:
@@ -127,30 +124,10 @@ async def analyst_archive(league_id: str, db=Depends(get_db)):
             await publication.serving_gate(db)
             visible = []
             for edition in editions:
-                episode = await db.scalar(select(RecapEpisode).where(
-                    RecapEpisode.league_id == league_id, RecapEpisode.season == edition['season'],
-                    RecapEpisode.week == edition['week']).limit(1))
-                if episode:
-                    from app.services.recap_video.text_authority import member_text_current, requires_text_proof
-                    if await member_text_current(db, episode, edition):
-                        visible.append(edition)
-                        continue
-                    if await requires_text_proof(db, episode):
-                        from app.services.recap_video.text_revalidation import member_text_revalidated
-                        if await member_text_revalidated(db, episode.episode_id, edition):
-                            visible.append(edition)
-                        continue
-                correction = await db.scalar(select(RecapEpisode.episode_id).where(
-                    RecapEpisode.league_id == league_id, RecapEpisode.season == edition['season'],
-                    RecapEpisode.week == edition['week'], RecapEpisode.lifecycle == 'correction').limit(1))
-                if correction:
-                    from app.services.recap_video.text_revalidation import member_text_revalidated
-                    if not await member_text_revalidated(db, correction, edition):
-                        continue
                 row = await publication.edition_row(db, league_id, edition['season'], edition['week'])
-                if row and (row.withdrawn or row.hold or not await publication.article_current(db, row)):
-                    continue
-                if row and digest(publication.public_article(edition)) != digest(json.loads(row.article_json)):
+                # A saved recap stays readable. Only the owner taking it down,
+                # or a damaged restore, hides one: never a change in the data.
+                if row and not await automatic_withdrawal(db, row):
                     continue
                 visible.append(edition)
             editions = visible

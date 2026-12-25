@@ -10,10 +10,9 @@ from sqlalchemy import select
 from app.config import get_settings
 from app.db.models import LeagueMembership, User
 from app.services.generation.models import LeagueSeason, LeagueSeries
-from app.services.generation.recap_budget import get_budget_view
-from app.services.generation.store import digest, resolve_policy
+from app.services.generation.store import digest
 from app.services.platform_client import connected_client
-from app.services.recap_monitor.evidence import game_gate, job_evidence, publication_proof, requires_recovery, video_evidence, workflow_evidence
+from app.services.recap_monitor.evidence import game_gate, job_evidence, publication_proof, video_evidence, workflow_evidence
 from app.services.recap_monitor.state import ZONE
 from app.services.recap_video.periods import scoring_period
 from sleeper_dynasty.api.nfl_inventory import fetch_inventory, week_evidence
@@ -143,14 +142,9 @@ async def collect(config, maker, cache_dir, now, previous):
                                   else 'help' if video['status'] == 'blocked' else 'pending')
                         observations.append({**item, 'status': status, 'proof': proof, 'video': video,
                             'recoverable': False, 'reason': 'video_' + video.get('reason', video['status']),
-                            'action': 'Review saved video preparation and publication in Admin; no additional AI calls are authorized',
+                            'action': 'The video has not been published. The written recap is readable.',
                             'progress': digest([proof, video])})
                         continue
-                    policy = await resolve_policy(db, series_id)
-                    budget = await get_budget_view(db, series_id, None, now)
-                    feature = policy['policy']['features']['analyst']
-                    if feature['max_calls'] > 6 or budget['caps']['combined_episode_microusd'] > 5_000_000 or budget['caps']['combined_month_microusd'] > 25_000_000:
-                        raise ValueError('monitor_authorization_ceiling_changed')
                     job, costs = await job_evidence(db, season.league_id, year, period['week'])
                     item.update(costs)
                     if job:
@@ -159,7 +153,7 @@ async def collect(config, maker, cache_dir, now, previous):
                                     readiness_week=json.loads(job.progress_json).get('week'),
                                     remaining_calls=max(0, job.max_calls-job.calls),
                                     last_progress_at=job.updated_at,
-                                    recoverable=await requires_recovery(db, job))
+                                    recoverable=False)
                         if job.kind == 'generation':
                             item['first_ready_observed_at'] = old.get('first_ready_observed_at', now)
                             item['generation_created_at'] = job.created_at
@@ -192,5 +186,5 @@ async def collect(config, maker, cache_dir, now, previous):
                           else 'source_or_authority_unavailable')
                 observations.append({**base, 'reason': reason, 'progress': reason,
                                      'recoverable': False,
-                                     'action': 'Review source access or league mapping; no replacement writing authorized'})
+                                     'action': 'The app could not read this league. It tries again by itself; if this keeps coming back, check the league and its Yahoo sign-in.'})
     return observations

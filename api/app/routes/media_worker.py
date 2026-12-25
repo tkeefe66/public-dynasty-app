@@ -11,6 +11,7 @@ from sqlalchemy import func, select, or_, and_
 from sqlalchemy.orm import aliased
 
 from app.auth.media_worker import require_media_worker, require_monitor_probe
+from app.config import get_settings
 from app.db.engine import get_sessionmaker
 from app.services.generation.models import stamp
 from app.services.generation.recap_models import RecapAsset
@@ -77,6 +78,8 @@ async def recap_monitor_health(worker=Depends(require_monitor_probe)):
 @router.get('/demand')
 async def demand(worker=Depends(require_media_worker)):
     """Infrastructure hint only: no lease, payload, spending or publication grant."""
+    if not get_settings().videos_enabled:
+        return {'needed': False}
     from app.services.generation.recap_models import RecapStage, RecapRecoveryRequest
     previous = aliased(RecapStage)
     ready = select(previous.id).where(previous.id == RecapStage.predecessor_id,
@@ -229,6 +232,8 @@ def translate(exc):
 @router.post("/claim")
 async def claim(request: Request, worker=Depends(require_media_worker)):
     await parse(request, Claim)
+    if not get_settings().videos_enabled:
+        return None
     async with get_sessionmaker().begin() as db:
         return await work.claim_stage(db, worker.worker_id, worker.capabilities, stamp())
 

@@ -4,10 +4,10 @@ import asyncio
 import pytest
 from sqlalchemy import select
 
-from app.services.generation import failure_ledger
 from app.services.generation.commands import finish
-from app.services.generation.failure_ledger import HOPELESS_AFTER, normalize, record
+from app.services.generation.failure_ledger import normalize, record
 from app.services.generation.models import GenerationFailure, GenerationOperation, stamp
+from app.services.generation.self_repair import STATUS
 from app.services.generation.store import Held
 
 from tests.test_generation_admin import admin_db as ledger_db  # noqa: F401
@@ -65,22 +65,6 @@ def test_a_repair_that_ends_in_finished_work_is_remembered_as_working(ledger_db)
     assert job(ledger_db, "paused").failure_fingerprint == ""
 
 
-def test_a_failure_repairs_never_fix_goes_straight_to_the_owner(ledger_db):  # noqa: F811
-    # Mutation: keep spending attempts on a bug that has failed every repair so far.
-    add(ledger_db, "first", "held", "worker_shutdown")
-    run_sweep(ledger_db)
-    async def teach():
-        async with ledger_db.begin() as db:
-            row = (await db.scalars(select(GenerationFailure))).one()
-            row.repairs_tried, row.repairs_worked = HOPELESS_AFTER, 0
-    asyncio.run(teach())
-    add(ledger_db, "fresh", "held", "worker_shutdown")
-    result = run_sweep(ledger_db)
-    assert job(ledger_db, "fresh").state == "held" and job(ledger_db, "fresh").retry_count == 0
-    assert result["owner"] >= 1
-    assert result["problems"][0]["code"] == "worker_shutdown"
-
-
 def test_a_failure_repairs_reliably_fix_is_retried_sooner(ledger_db):  # noqa: F811
     add(ledger_db, "first", "held", "worker_shutdown")
     assert run_sweep(ledger_db, later=120)["waiting"] == 1
@@ -92,19 +76,8 @@ def test_a_failure_repairs_reliably_fix_is_retried_sooner(ledger_db):  # noqa: F
     asyncio.run(teach())
     add(ledger_db, "fresh", "held", "worker_shutdown")
     assert run_sweep(ledger_db, later=120)["repaired"] == 1
-    assert run_sweep(ledger_db)["problems"] == []
-
-
-def test_free_imports_are_never_judged_hopeless(ledger_db):  # noqa: F811
-    add(ledger_db, "import", "held", "worker_shutdown", kind="refresh", feature="", subject="",
-        max_calls=0)
-    async def teach():
-        async with ledger_db.begin() as db:
-            saved = await db.get(GenerationOperation, "import")
-            row = await failure_ledger.for_job(db, saved)
-            row.repairs_tried = 50
-    asyncio.run(teach())
-    assert run_sweep(ledger_db, later=LATER)["repaired"] == 1
+    run_sweep(ledger_db)
+    assert STATUS["problems"] == []
 
 
 @pytest.mark.asyncio
@@ -138,32 +111,3 @@ async def test_the_worker_records_a_real_failure_with_its_cause(maker, tmp_path)
         assert (row.feature, row.code, row.error_class, row.count) == ("gm_rating_blurb", "execution_failed", "ValueError", 1)
         assert row.sample.startswith("Content validation failed")
         assert saved.failure_fingerprint == row.fingerprint and saved.state == "needs_attention"
-
-
-def test_a_job_that_only_stopped_at_a_safety_stop_is_never_judged_hopeless(ledger_db):  # noqa: F811
-    # Production 2026-12-08: thirteen stories were resumed while their stop was
-    # shut, each resume counted as a failed repair, and once the stop reopened
-    # they were left for the owner as a bug with no button to free them.
-    add(ledger_db, "gated", "held", "feature_breaker_open")
-    async def teach():
-        async with ledger_db.begin() as db:
-            row = await failure_ledger.for_job(db, await db.get(GenerationOperation, "gated"))
-            row.repairs_tried, row.repairs_worked = HOPELESS_AFTER + 3, 0
-    asyncio.run(teach())
-    assert run_sweep(ledger_db)["repaired"] == 1
-    assert job(ledger_db, "gated").state == "queued"
-
-
-def test_a_job_waiting_on_its_yahoo_proof_of_access_is_never_judged_hopeless(ledger_db):  # noqa: F811
-    # Production 2026-12-08: two blurbs were resumed six times before the job
-    # learned to renew its own proof, and were then left for the owner although
-    # the owner's Yahoo sign-in was connected the whole time.
-    add(ledger_db, "proof", "held", "provider_grant_changed")
-    async def teach():
-        async with ledger_db.begin() as db:
-            row = await failure_ledger.for_job(db, await db.get(GenerationOperation, "proof"))
-            row.repairs_tried, row.repairs_worked = HOPELESS_AFTER + 3, 0
-    asyncio.run(teach())
-    assert run_sweep(ledger_db)["repaired"] == 1
-    assert job(ledger_db, "proof").state == "queued"
-

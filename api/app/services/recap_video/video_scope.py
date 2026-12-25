@@ -163,28 +163,6 @@ async def _cancel_elsewhere(db, chosen: set) -> int:
     return count
 
 
-async def _retest_stop(db):
-    """Give the video safety stop a fresh round of its own self-tests.
-
-    The failures that closed it came from leagues that no longer get videos.
-    This does not open the stop: the next sweep lets one job through, and one
-    more failure closes it again, exactly as any other self-test.
-    """
-    from app.services.generation.self_repair import PROBE_DELAYS
-    from app.services.generation.models import stamp
-    from app.services.generation.store import dump, lock_control
-    control = await lock_control(db)
-    breakers = json.loads(control.breakers_json)
-    item = breakers.get("recap_video")
-    if not item or not item.get("open"):
-        return
-    item.update(probes=0, opened_at=stamp() - PROBE_DELAYS[0])
-    item.pop("probing", None)
-    control.breakers_json = dump(breakers)
-    audit(db, ACTOR, "breaker_retest_scheduled", "global",
-        "Video jobs in leagues that no longer get videos were cancelled; the video safety stop tests itself again")
-
-
 async def apply(db) -> dict:
     """Idempotent; safe to call on every sweep."""
     result = {"leagues": 0, "policies": 0, "calibrated": 0, "authorized": 0, "cancelled": 0}
@@ -220,8 +198,6 @@ async def apply(db) -> dict:
         except Held as exc:
             log.warning("video league series=%s cannot publish automatically: %s", row.id, exc.code)
     result["cancelled"] = await _cancel_elsewhere(db, chosen)
-    if result["cancelled"]:
-        await _retest_stop(db)
     if any(result[key] for key in ("policies", "calibrated", "authorized", "cancelled")):
         log.info("video leagues %s", result)
     return result

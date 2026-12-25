@@ -20,33 +20,15 @@ def test_text_reconciliation_defaults_on_without_authorizing_generation_or_media
 
 
 @pytest.mark.asyncio
-async def test_enabling_text_reconciliation_holds_accumulated_candidates(maker):
-    from app.services.generation.administration import update_policy
-    from app.services.generation.models import GenerationCandidate, LeagueSeason, LeagueSeries
-    from app.services.generation.store import save_policy
-    async with maker.begin() as db:
-        db.add(LeagueSeries(id="text-series", lifecycle="active", hold="", activated_at=100, activation_week=1))
-        db.add(LeagueSeason(league_id="text-league", provider="sleeper", provider_key="text-league",
-            series_id="text-series", season=2026, latest_week=8))
-        db.add(GenerationCandidate(key="text-backlog", series_id="text-series", league_id="text-league",
-            feature="analyst", subject="text-subject", event="week-7", payload_json="{}", digest="old", hold=""))
-        await save_policy(db, "app", {"paused": False, "recap_text_reconciliation": False}, 0, "owner", "setup")
-    async with maker.begin() as db:
-        await update_policy(db, "app", {"paused": False, "recap_text_reconciliation": True}, 1, "owner", "enable")
-    async with maker() as db:
-        assert (await db.get(GenerationCandidate, "text-backlog")).hold == "historical_approval_required"
-        assert (await db.get(LeagueSeries, "text-series")).activation_week == 8
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("feature,paused,reason", [
     ({"mode": "automatic"}, False, ""),
-    ({"mode": "manual"}, False, "manual_approval_required"),
-    ({"mode": "disabled"}, False, "recap_feature_paused"),
-    ({"mode": "automatic", "paused": True}, False, "recap_feature_paused"),
+    # Saved modes and pauses of one kind of writing no longer decide anything.
+    ({"mode": "manual"}, False, ""),
+    ({"mode": "disabled"}, False, ""),
+    ({"mode": "automatic", "paused": True}, False, ""),
     ({"mode": "automatic"}, True, "app_paused"),
 ])
-async def test_default_text_workflow_preserves_analyst_authority(maker, feature, paused, reason):
+async def test_only_the_app_switch_stops_written_recaps(maker, feature, paused, reason):
     from tests.test_generation_gateway import seed_job
     from app.services.generation.store import save_policy
     from app.services.recap_video.contracts import EpisodeKey
@@ -150,15 +132,17 @@ async def test_captured_missing_format_payload_cannot_activate(maker):
     from pathlib import Path
     from types import SimpleNamespace
 
-    from app.services.generation.registry import register_entry, set_series
+    from app.services.generation.registry import register_entry, activate_verified
     raw = json.loads((Path(__file__).parents[2] / "tests/fixtures/league_meta.json").read_text())
     entry = SimpleNamespace(league_id=raw["league_id"], chain=[raw], capabilities={},
         league_name_by_id={raw["league_id"]: raw["name"]}, league_season_by_id={}, week_recap={})
     async with maker.begin() as db:
         season = await register_entry(db, entry, verified=True)
-        with pytest.raises(ValueError, match="verify"):
-            await set_series(db, season.series_id, expected_revision=1, lifecycle="active",
-                profile="dynasty", actor="owner", reason="activate", activate=True)
+        await activate_verified(db)
+        from app.services.generation.models import LeagueSeries
+        assert not (await db.get(LeagueSeries, season.series_id)).activated_at
+
+
 def test_lower_scope_cannot_raise_app_concurrency_and_reports_true_pause_origin():
     from app.services.generation.policy import effective
     result = effective([("app", {"paused": True, "max_concurrency": 1}),
@@ -166,11 +150,15 @@ def test_lower_scope_cannot_raise_app_concurrency_and_reports_true_pause_origin(
     assert result["policy"]["max_concurrency"] == 1
     assert result["sources"]["paused"] == "app"
     assert result["sources"]["max_concurrency"] == "app"
+
+
 def test_profile_cannot_raise_default_app_concurrency():
     from app.services.generation.policy import effective
     resolved = effective([("app", {"paused": False}), ("profile:dynasty", {"max_concurrency": 4})])
     assert resolved["policy"]["max_concurrency"] == 1
     assert effective([("app", {"paused": False, "max_concurrency": 4})])["policy"]["max_concurrency"] == 4
+
+
 def test_six_call_recap_reserves_both_repairs_below_existing_episode_cap():
     # Mutation: reserve only the original four calls, or allow six video calls.
     import pytest

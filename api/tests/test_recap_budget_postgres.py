@@ -34,18 +34,20 @@ async def test_last_allowance_race_has_one_winner(pgmaker):
 
 
 @pytest.mark.asyncio
-async def test_cap_change_commits_before_waiting_admission(pgmaker):
+async def test_a_lowered_limit_commits_before_waiting_admission(pgmaker):
     # Mutation: cap writes and admission acquire different serialization locks.
     await seed(pgmaker)
     async def reserve():
         async with pgmaker.begin() as db:
             await budget.reserve_plan(db, "episode", "series", "waiting", [allocation()], NOW)
     async with pgmaker.begin() as db:
-        await budget.save_caps(db, "series", budget.RecapCaps(video_episode_microusd=1_000_000), 0, "owner", "Lower", False)
+        from app.repositories.app_settings import set_monthly_budget
+        await budget.lock_control(db)
+        await set_monthly_budget(db, 1.0)
         waiting = asyncio.create_task(reserve())
         await asyncio.sleep(0.05)
         assert not waiting.done()
-    with pytest.raises(Held, match="video_episode"):
+    with pytest.raises(Held, match="monthly_limit_reached"):
         await waiting
 
 
@@ -89,7 +91,6 @@ async def test_ledger_migration_roundtrip_preserves_existing_policy_and_receipts
     from alembic import command
     from alembic.config import Config
     from app.db.base import Base
-    from app.services.generation.models import ProviderAttempt
     from app.services.generation.recap_models import RecapBudgetPolicy
     from app.services.generation.store import dump
     from sqlalchemy import text, select
@@ -102,7 +103,7 @@ async def test_ledger_migration_roundtrip_preserves_existing_policy_and_receipts
     config.set_main_option("script_location", str(api / "migrations"))
     await asyncio.to_thread(command.upgrade, config, "0011_recap_budget")
     async with pgmaker.begin() as db:
-        db.add(RecapBudgetPolicy(series_id="series", caps_json=dump(budget.RecapCaps().model_dump())))
+        db.add(RecapBudgetPolicy(series_id="series", caps_json=dump({"video_episode_microusd": 1})))
         # Historical schema intentionally predates provider/account columns. Use
         # its persisted shape rather than today's expanded ORM mapping.
         await db.execute(text("""INSERT INTO provider_attempts
@@ -133,7 +134,8 @@ async def test_complete_video_envelopes_compete_for_month_before_any_script(pgma
     import json
     await seed_script(pgmaker, tmp_path, monkeypatch)
     async with pgmaker.begin() as db:
-        await budget.save_caps(db, 'series', budget.RecapCaps(video_month_microusd=4_900_000), 0, 'owner', 'Two script plans fit, two complete video plans do not', False)
+        from app.repositories.app_settings import set_monthly_budget
+        await set_monthly_budget(db, 4.9)  # two script plans fit, two complete video plans do not
         job = await db.get(GenerationOperation, 'job')
         feature = json.loads(job.policy_json)['policy']['features']['recap_video']
         plan = bounded_plan(job.id, job.feature, feature, feature, job.max_calls)
@@ -145,6 +147,6 @@ async def test_complete_video_envelopes_compete_for_month_before_any_script(pgma
                 await asyncio.sleep(.02)
             return 'admitted'
         except Held as exc:
-            assert exc.code == 'recap_budget_video_month'
+            assert exc.code == 'monthly_limit_reached'
             return 'held'
     assert sorted(await asyncio.gather(reserve(1), reserve(2))) == ['admitted', 'held']

@@ -40,6 +40,3 @@ async def test_preparation_attention_retries_resolves_and_reopens(maker, tmp_pat
             episode = await db.get(RecapEpisode, ident)
             assert episode.hold == ''
             assert episode.lifecycle != 'held'
-            from app.services.recap_video.admin_actions import episode_view
-            view = await episode_view(db, ident)
-            assert view['reason'] == reason

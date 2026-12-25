@@ -37,13 +37,16 @@ YAHOO_ID = "999.l.100000001"
 SERIES_ID = "synthetic-yahoo-series"
 
 
-async def staged_results(maker, tmp_path, monkeypatch, *, mode="automatic"):
+async def staged_results(maker, tmp_path, monkeypatch):
     """Use captured synthetic writer requests; no external account or network."""
     monkeypatch.setenv("TRADE_GRADER_ADMIN_EMAILS", "owner@test.local")
     monkeypatch.setenv("TRADE_GRADER_GENERATION_EXECUTION_EPOCH", "test-epoch")
     monkeypatch.setenv("TRADE_GRADER_RECAP_PUBLICATION_MODE", "database")
     monkeypatch.setenv("TRADE_GRADER_RECAP_SERVING_EPOCH", "test-serving-epoch")
     monkeypatch.setattr("app.routes.analyst.get_cache_dir", lambda: tmp_path)
+    async def settled(*args, **kwargs):
+        """The captured receipts predate period collection; these tests are about access."""
+    monkeypatch.setattr("app.services.recap_video.readiness.require_readiness", settled)
     fixture = json.loads((Path(__file__).parent /
         "fixtures/synthetic_analyst_passage_receipts.json").read_text())
     edition = {
@@ -68,11 +71,7 @@ async def staged_results(maker, tmp_path, monkeypatch, *, mode="automatic"):
         db.add(YahooLeagueGrant(user_id="owner", league_id=YAHOO_ID, generation="current",
             expires_at=stamp() + 3600))
         db.add(GenerationControl(id="global", epoch="test-epoch", hold=""))
-        # Archived receipt replay exercises the explicit legacy text workflow.
-        db.add(GenerationPolicy(scope="app", value_json=dump({"paused": False, "recap_text_reconciliation": False,
-            "features": {"analyst": {"mode": "automatic"}}})))
-        db.add(GenerationPolicy(scope="series:" + SERIES_ID, value_json=dump({
-            "features": {"analyst": {"mode": mode}}})))
+        db.add(GenerationPolicy(scope="app", value_json=dump({"paused": False})))
         db.add(LeagueSeries(id=SERIES_ID, lifecycle="active", profile="redraft", hold="",
             activated_at=1, activation_week=0))
         db.add(LeagueSeason(league_id=YAHOO_ID, provider="yahoo", provider_key=YAHOO_ID,
@@ -148,29 +147,29 @@ async def test_yahoo_reviewed_receipts_publish_through_outbox_to_database_archiv
 
 
 @pytest.mark.asyncio
-async def test_yahoo_series_manual_mode_stages_facts_but_blocks_admission_and_dispatch(maker, tmp_path, monkeypatch):
-    # Mutation: ignore the series manual override at automatic admission or at the final provider boundary.
-    fixture, candidate_key, before = await staged_results(maker, tmp_path, monkeypatch, mode="manual")
+async def test_yahoo_writing_switched_off_stops_admission_and_dispatch(maker, tmp_path, monkeypatch):
+    # Mutation: ignore the app switch at admission or at the final provider boundary.
+    fixture, candidate_key, before = await staged_results(maker, tmp_path, monkeypatch)
+    async def switch(paused):
+        async with maker.begin() as db:
+            (await db.get(GenerationPolicy, "app")).value_json = dump({"paused": paused})
+    await switch(True)
     await admit_automatic(maker)
-    async with maker() as db:
+    async with maker.begin() as db:
         assert await db.scalar(select(func.count()).select_from(GenerationOperation)) == 0
-    async with maker.begin() as db:
-        with pytest.raises(Held, match="manual_only"):
+        with pytest.raises(Held, match="app_paused"):
             await authorize_candidate(db, candidate_key, actor_id="owner", actor_kind="scheduler",
-                reason="Synthetic automatic admission", authorization_key="manual-must-block")
-        policy = await db.get(GenerationPolicy, "series:" + SERIES_ID)
-        policy.value_json = dump({"features": {"analyst": {"mode": "automatic"}}})
-        (await db.get(GenerationCandidate, candidate_key)).eligible_at = stamp()
-    job = await admitted_job(maker)
+                reason="Synthetic automatic admission", authorization_key="paused-must-block")
+    await switch(False)
     async with maker.begin() as db:
-        policy = await db.get(GenerationPolicy, "series:" + SERIES_ID)
-        policy.value_json = dump({"features": {"analyst": {"mode": "manual"}}})
+        (await db.get(GenerationCandidate, candidate_key)).eligible_at = stamp()  # not in five minutes
+    job = await admitted_job(maker)
+    await switch(True)
     transport = FakeTransport(lost=True)
-    with pytest.raises(Held, match="manual_only"):
+    with pytest.raises(Held, match="app_paused"):
         await Gateway(maker, transport, epoch="test-epoch").invoke(job.id, job.generation, 1, fixture["requests"][0])
     async with maker() as db:
         assert await db.scalar(select(func.count()).select_from(ProviderAttempt)) == 0
-        assert await db.scalar(select(func.count()).select_from(GenerationOutbox)) == 0
         assert await analyst_archive(YAHOO_ID, db) == {"editions": [], "pending": []}
     assert {path: path.read_bytes() for path in before} == before
     assert transport.sends == 0

@@ -2,11 +2,11 @@
 import json
 from types import SimpleNamespace
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 
 from app.config import get_settings
-from app.services.generation.models import (ArtifactHead, ContentArtifact, GenerationAudit,
-    GenerationOperation, ProviderAttempt, stamp)
+from app.services.generation.models import (ArtifactHead, GenerationAudit,
+    GenerationOperation, ProviderAttempt)
 from app.services.generation.store import Held, digest, dump, lock_control
 from app.services.recap_video.qualification import require_admin_actor
 
@@ -25,71 +25,6 @@ async def _receipts(db, job):
         model=r.model, usage_json=r.usage_json, pricing_json=r.pricing_json, provider_request_id=r.provider_request_id,
         status_code=r.status_code, error_code=r.error_code, settled_at=r.settled_at) for r in rows]
     return rows, digest(values)
-
-
-async def _context(db, operation_id, actor_id):
-    from app.services.recap_video.script_replacement import require_failed_script
-    from app.services.recap_video.contracts import require_script_inputs
-    from app.services.recap_video.workflow import require_media_preflight
-    from app.services.generation.commands import require_actor
-    from app.services.generation.store import resolve_policy
-    await require_admin_actor(db, actor_id)
-    job = await db.get(GenerationOperation, operation_id)
-    if not job:
-        raise Held('recap_editorial_original_missing')
-    episode, cost = await require_failed_script(db, job)
-    latest = await db.scalar(select(GenerationOperation.id).where(GenerationOperation.subject == job.subject,
-        GenerationOperation.kind == 'generation').order_by(GenerationOperation.created_at.desc(), GenerationOperation.id.desc()).limit(1))
-    if latest != job.id:
-        raise Held('recap_editorial_original_changed')
-    await require_actor(db, SimpleNamespace(kind='generation', actor_id=actor_id, league_id=job.league_id,
-        connection_generation=job.connection_generation))
-    original_saved = json.loads(job.payload_json)
-    if digest(original_saved) != job.request_digest:
-        raise Held('recap_editorial_original_changed')
-    saved = {**original_saved, 'media_qualification_digest': digest(await require_media_preflight(db, episode.episode_id))}
-    await require_script_inputs(db, job.series_id, job.league_id, saved)
-    control = await lock_control(db)
-    if (get_settings().generation_emergency_pause or control.hold or not control.epoch
-            or job.epoch != control.epoch or get_settings().generation_execution_epoch != control.epoch):
-        raise Held('recap_editorial_execution_held')
-    policy = await resolve_policy(db, job.series_id)
-    feature = policy['policy']['features']['recap_video']
-    if policy['blocked_by'] or feature['paused'] or feature['mode'] == 'disabled':
-        raise Held('recap_editorial_policy_held')
-    from app.services.generation.models import LeagueSeason
-    from app.services.generation.policy import paid_capabilities, supports_feature
-    season = await db.get(LeagueSeason, job.league_id)
-    if not season or not season.verified_at or not supports_feature(
-            paid_capabilities(json.loads(season.capabilities_json)), season.provider, job.feature):
-        raise Held('capability_unknown_or_unsupported')
-    receipts, receipt_digest = await _receipts(db, job)
-    return job, episode, saved, receipts, dict(original_id=job.id, original_generation=job.generation,
-        original_state=job.state, original_request_digest=job.request_digest, original_source_digest=digest(original_saved),
-        source_digest=digest(saved),
-        receipt_digest=receipt_digest, prior_cost_microusd=cost, actor_id=actor_id,
-        epoch=control.epoch, policy_digest=digest(policy))
-
-
-async def get_editorial_source(db, *, operation_id, actor_id):
-    job, episode, saved, receipts, fence = await _context(db, operation_id, actor_id)
-    script, review = None, None
-    for receipt in reversed(receipts):
-        try:
-            body = json.loads(json.loads(receipt.receipt_json)['body'])
-            blocks = [b for b in body['content'] if b.get('type') == 'tool_use']
-            if len(blocks) == 1:
-                if blocks[0].get('name') == 'submit_script' and script is None:
-                    from sleeper_dynasty.llm.recap_video_writer import Script
-                    script = Script.model_validate(blocks[0]['input']).model_dump(exclude_unset=True)
-                if blocks[0].get('name') == 'review_script' and review is None:
-                    review = blocks[0]['input']
-        except (KeyError, ValueError, TypeError):
-            continue
-    if script is None:
-        raise Held('recap_editorial_saved_script_missing')
-    return dict(operation_id=job.id, episode_id=episode.episode_id, source=saved, script=script,
-        claims=saved['claims'], review=review, fence=fence)
 
 
 def _validate(script, review, saved, *, require_renderable=True):
@@ -124,103 +59,6 @@ def _validate(script, review, saved, *, require_renderable=True):
     except (ValueError, TypeError, KeyError):
         raise Held('recap_editorial_review_invalid') from None
     return normalized
-
-
-async def _budget(db, job):
-    from app.services.recap_video.narration_budget import envelope_allocation
-    from app.services.generation import recap_budget as budget
-    from app.services.generation.recap_models import RecapBudgetPolicy
-    from datetime import UTC
-    allocation = await envelope_allocation(db, job)
-    now = stamp()
-    policy = await db.get(RecapBudgetPolicy, job.series_id)
-    rows = await budget._obligations(db)
-    if any(r['episode'] == json.loads(job.payload_json)['episode_id'] and (r['unknown'] or r['outcome_unknown']) for r in rows):
-        raise Held('recap_provider_outcome_unknown')
-    proposed = rows + [dict(series=job.series_id, episode=json.loads(job.payload_json)['episode_id'], category='video',
-        known=0, reserved=allocation['max_microusd'], month=budget.month_key(now), app_month=budget.month_key(now, UTC),
-        unknown=False, unbounded=False)]
-    budget._check_balances(proposed, job.series_id, json.loads(job.payload_json)['episode_id'], budget._caps(policy), now)
-    await budget._check_app(db, proposed, now)
-    # Bind caps and prices, not moving usage totals. Apply checks capacity anew.
-    return allocation, dict(caps=budget._caps(policy).model_dump(), caps_revision=policy.revision if policy else 0,
-        narration_maximum_microusd=allocation['max_microusd'], rate_snapshot=allocation['rate_snapshot'])
-
-
-async def preview_editorial(db, *, operation_id, script, semantic_review, actor_id, reason):
-    if not reason.strip():
-        raise Held('recap_editorial_reason_required')
-    job, episode, saved, receipts, fence = await _context(db, operation_id, actor_id)
-    script = _validate(script, semantic_review, saved)
-    _, budget = await _budget(db, job)
-    manifest = dict(operation_id=operation_id, fence=fence, script=script, semantic_review=semantic_review, budget=budget,
-        created_at=stamp(), expires_at=stamp()+TTL)
-    row = GenerationAudit(actor_id=actor_id, action='recap_editorial_preview', target=job.id,
-        reason=reason, after_json=dump(manifest))
-    db.add(row)
-    await db.flush()
-    return dict(preview_id=row.id, digest=digest(manifest), script_digest=digest(script),
-        narration_maximum_microusd=budget['narration_maximum_microusd'], prior_cost_microusd=fence['prior_cost_microusd'],
-        expires_at=manifest['expires_at'], new_writer_calls=0)
-
-
-async def apply_editorial(db, *, preview_id, preview_digest, actor_id, reason):
-    await require_admin_actor(db, actor_id)
-    await lock_control(db)
-    preview = await db.get(GenerationAudit, preview_id)
-    if not preview or preview.action != 'recap_editorial_preview' or preview.actor_id != actor_id or not reason.strip():
-        raise Held('recap_editorial_preview_invalid')
-    manifest = json.loads(preview.after_json)
-    if digest(manifest) != preview_digest:
-        raise Held('recap_editorial_preview_changed')
-    existing = await db.scalar(select(GenerationOperation).where(GenerationOperation.authorization_key == 'editorial:'+preview_id))
-    if existing:
-        artifact = await db.get(ContentArtifact, existing.artifact_id)
-        await require_editorial_artifact(db, artifact)
-        return dict(artifact_id=artifact.id, operation_id=existing.id, new_writer_calls=0)
-    if manifest['expires_at'] <= stamp():
-        raise Held('recap_editorial_preview_expired')
-    old, episode, saved, receipts, fence = await _context(db, preview.target, actor_id)
-    script = _validate(manifest['script'], manifest['semantic_review'], saved)
-    _, budget = await _budget(db, old)
-    if fence != manifest['fence'] or budget != manifest['budget']:
-        raise Held('recap_editorial_preview_changed')
-    authority = GenerationAudit(actor_id=actor_id, action='recap_editorial_approved', target=old.id,
-        reason=reason, after_json=dump(dict(preview_id=preview_id, preview_digest=preview_digest)))
-    db.add(authority)
-    await db.flush()
-    job = GenerationOperation(kind='recap_editorial', feature='recap_video', league_id=old.league_id,
-        series_id=old.series_id, subject=old.subject, actor_id=actor_id, actor_kind='admin',
-        state='succeeded', active_key=None, authorization_key='editorial:'+preview_id,
-        request_digest=digest(saved), payload_json=dump(saved), policy_json=old.policy_json,
-        connection_generation=old.connection_generation, epoch=fence['epoch'], calls=0, max_calls=0,
-        reason='editorial_reviewed')
-    db.add(job)
-    await db.flush()
-    payload = dict(script=script, claims=saved['claims'], episode_id=episode.episode_id,
-        article_digest=saved['published_article']['digest'], source_digest=saved['source_digest'],
-        recap_facts_digest=saved['recap_facts_digest'], editorial_authority_id=authority.id, original_operation_id=old.id)
-    revision = (await db.scalar(select(func.max(ContentArtifact.revision)).where(ContentArtifact.subject == old.subject)) or 0) + 1
-    artifact = ContentArtifact(operation_id=job.id, series_id=old.series_id, league_id=old.league_id,
-        feature='recap_video', subject=old.subject, revision=revision, payload_json=dump(payload), digest=digest(payload),
-        facts_json=dump(saved), provenance='editorial_reviewed')
-    db.add(artifact)
-    await db.flush()
-    job.artifact_id = artifact.id
-    db.add(ArtifactHead(subject=old.subject, artifact_id=artifact.id, revision=artifact.revision))
-    authority.after_json = dump(dict(preview_id=preview_id, preview_digest=preview_digest,
-        artifact_id=artifact.id, artifact_digest=artifact.digest, operation_id=job.id,
-        source_digest=digest(saved), original_operation_id=old.id))
-    from app.services.recap_video.editorial_envelope import preview_original_envelope_release, reconcile_original_envelope
-    release = await preview_original_envelope_release(db,artifact_id=artifact.id,actor_id=actor_id)
-    await reconcile_original_envelope(db,artifact_id=artifact.id,preview_digest=release['digest'],actor_id=actor_id,
-        reason='Accepted editorial script supersedes original unused narration reservation')
-    from app.services.recap_video.narration_budget import envelope_allocation
-    from app.services.generation.recap_budget import reserve_plan
-    allocation = await envelope_allocation(db, job)
-    await reserve_plan(db, episode.episode_id, old.series_id, 'operation:'+job.id, [allocation], stamp())
-    await db.flush()
-    return dict(artifact_id=artifact.id, operation_id=job.id, new_writer_calls=0)
 
 
 async def require_editorial_artifact(db, artifact, *, require_renderable=True, require_preflight=True):

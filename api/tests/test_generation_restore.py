@@ -1,4 +1,3 @@
-from types import SimpleNamespace
 
 import pytest
 from app.db.base import Base
@@ -56,24 +55,21 @@ async def test_legacy_import_is_idempotent_and_keeps_unknown_identity_visible(ma
 
 
 @pytest.mark.asyncio
-async def test_quarantine_cannot_be_cleared_by_pause_then_old_epoch_activation(maker, monkeypatch):
-    from app.services.generation.administration import control_action
+async def test_quarantine_cannot_be_cleared_by_switching_writing_on(maker, monkeypatch):
+    from app.services.generation.controls import set_writing
     from app.services.generation.recovery import quarantine
     from app.services.generation.store import Held
     await seed_job(maker)
     monkeypatch.setenv("TRADE_GRADER_GENERATION_EXECUTION_EPOCH", "test-epoch")
     async with maker.begin() as db:
         await quarantine(db)
-        control = await db.get(GenerationControl, "global")
-        await control_action(db, SimpleNamespace(action="pause", expected_revision=control.revision, reason="Pause"), "owner")
+        await set_writing(db, False, "owner")
         with pytest.raises(Held, match="fresh_execution_epoch_required"):
-            await control_action(db, SimpleNamespace(action="activate", expected_revision=control.revision,
-                reason="Activate", workers_stopped=True), "owner")
+            await set_writing(db, True, "owner")
 
 
 @pytest.mark.asyncio
 async def test_generation_rows_roundtrip_without_receipt_or_artifact_changes(maker, tmp_path):
-    from app.services.generation.recap_budget import RecapCaps
     from app.services.generation.recap_models import RecapBudgetPolicy, RecapBudgetPlan, RecapBudgetAllocation
     from app.services.generation.recap_models import RecapEpisode, RecapObservation, RecapScheduleInventory
     from app.services.backup_service import load_database
@@ -105,7 +101,7 @@ async def test_generation_rows_roundtrip_without_receipt_or_artifact_changes(mak
         db.add(GenerationFailure(fingerprint="failure", kind="generation", feature="analyst",
             code="execution_failed", count=2, repairs_tried=1))
         db.add(RecapBudgetPolicy(series_id="series", revision=2,
-            caps_json=dump(RecapCaps().model_dump()), updated_at=123))
+            caps_json=dump({"video_episode_microusd": 1}), updated_at=123))
         db.add(RecapBudgetPlan(id="plan", series_id="series", episode_id="episode", plan_key="first", digest="bound"))
         db.add(RecapBudgetAllocation(plan_id="plan", key="1", category="written", operation_id="job",
             attempt_id="attempt", month_key="2026-10", max_microusd=500, outstanding_microusd=0,

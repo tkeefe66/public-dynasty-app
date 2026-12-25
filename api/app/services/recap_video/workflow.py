@@ -135,9 +135,6 @@ async def preflight_use(db, episode):
     if episode.lifecycle in ("ready", "waiting_for_article"):
         await bind_delivered_article(db, episode)
         article = await _published_article(db, episode)
-        control = await lock_control(db)
-        if json.loads(control.breakers_json).get("recap_video", {}).get("open"):
-            return None
         written = await db.get(ContentArtifact, article["artifact_id"])
         return dict(since=max(written.created_at, job.updated_at if job else 0))
     if episode.lifecycle == "scripting" and job:
@@ -749,8 +746,7 @@ async def settle_receipt(db, attempt_id, *, worker_id):
     attempt.cost_microusd, attempt.state, attempt.error_code = amount, state, error
     receipt = next(reversed(receipts.values()))
     from app.services.generation.provider_control import record_failure
-    await record_failure(db, attempt.provider, attempt.account_key, receipt.get("status"), stamp(),
-        accounting_unknown=amount is None)
+    await record_failure(db, attempt.provider, attempt.account_key, receipt.get("status"), stamp())
     allocation = await db.scalar(select(RecapBudgetAllocation).where(RecapBudgetAllocation.attempt_id == attempt.id))
     if not allocation:
         raise Held("media_allocation_missing")
@@ -807,10 +803,12 @@ async def preparation_attention(db, episode_id, reason=''):
 async def advance_media(maker):
     """API projector joins published article -> normal script queue -> media checkpoints."""
     await reconcile_media_receipts(maker)
+    if not get_settings().videos_enabled:
+        return  # Published videos stay viewable; nothing new is made.
     async with maker.begin() as db:
         await lock_control(db)
-        from app.services.recap_video.article_resume import resume_automatic_articles
-        await resume_automatic_articles(db)
+        from app.services.recap_video import video_scope
+        await video_scope.apply(db)
         episodes = (await db.scalars(select(RecapEpisode).where(RecapEpisode.lifecycle.in_(("ready", "waiting_for_article",
             "scripting", "narration", "speech_check", "rendering", "media_check", "review")),
             RecapEpisode.hold == "", RecapEpisode.admitted_at > 0).order_by(RecapEpisode.observed_at.desc()).limit(50))).all()

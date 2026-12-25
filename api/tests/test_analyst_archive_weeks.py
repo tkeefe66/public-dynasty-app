@@ -48,13 +48,13 @@ async def test_missing_playoff_weeks_are_explained_without_private_codes(archive
     # Mutation: return readable editions only, so a held week silently vanishes.
     AnalystStore(tmp_path).save(LEAGUE, edition(12))
     result = await archive(
-        episode(14, lifecycle="correction", hold="recap_facts_changed"),
+        episode(14, lifecycle="held", hold="source_error"),
         episode(15, period_id="playoff:1", round=1, hold="private source https://secret.invalid"),
         episode(17, period_id="playoff:2", round=2, nfl_weeks_json="[16, 17]", hold="round_incomplete"))
     assert [e.week for e in result.editions] == [12]
     assert [(p.week, p.nfl_weeks, p.playoff_round, p.status) for p in result.pending] == [
         (17, [16, 17], 2, "settling"), (15, [15], 1, "checking"),
-        (14, [14], None, "correcting"), (13, [13], None, "none")]
+        (14, [14], None, "checking"), (13, [13], None, "none")]
     assert "secret" not in result.model_dump_json()
     assert all(p.message == PENDING_MESSAGES[p.status] for p in result.pending)
 

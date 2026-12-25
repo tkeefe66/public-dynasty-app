@@ -168,9 +168,6 @@ def create_app() -> FastAPI:
     app.include_router(admin.router)
     from app.routes import generation_admin
     app.include_router(generation_admin.router)
-    from app.routes import recap_admin
-    app.include_router(recap_admin.router)
-    app.include_router(recap_admin.episodes)
     from app.routes import media_worker
     app.include_router(media_worker.router)
     return app

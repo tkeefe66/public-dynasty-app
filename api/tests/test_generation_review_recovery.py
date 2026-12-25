@@ -1,16 +1,15 @@
 import asyncio
 import json
-from types import SimpleNamespace
 
 import pytest
-from app.services.generation.administration import job_action
 from app.services.generation.models import (
     ContentArtifact,
     GenerationAudit,
     GenerationOperation,
     ProviderAttempt,
+    stamp,
 )
-from app.services.generation.store import Held
+from app.services.generation.self_repair import sweep
 from app.services.generation.transport import Receipt
 from app.services.generation.worker import Worker
 from sqlalchemy import func, select
@@ -23,9 +22,7 @@ VALID_BODY = json.dumps({**BODY, "content": [{"type": "text", "text": json.dumps
 
 async def resume(maker):
     async with maker.begin() as db:
-        job = await db.get(GenerationOperation, "job")
-        return await job_action(db, job.id, SimpleNamespace(expected_generation=job.generation,
-            expected_state=job.state, action="resume", reason="Recover saved provider work"), "owner")
+        return await sweep(db, stamp() + 10 ** 6)
 
 
 @pytest.mark.asyncio
@@ -69,8 +66,6 @@ async def test_settled_late_receipt_resumes_original_authorization_without_repur
     transport = FakeTransport(lost=True)
     worker = Worker(maker, tmp_path, transport=transport, epoch="test-epoch")
     await worker.tick()
-    with pytest.raises(Held, match="provider_outcome_unknown"):
-        await resume(maker)
     async with maker() as db:
         attempt = await db.scalar(select(ProviderAttempt))
         ident = attempt.id
@@ -105,23 +100,9 @@ async def test_saved_receipt_recovers_after_local_accounting_failure(maker, tmp_
         assert job.state == "held"
         assert job.reason == "receipt_persistence_failed"
         assert (await db.scalar(select(ProviderAttempt))).receipt_json
-    with pytest.raises(Held, match="provider_outcome_unknown"):
-        await resume(maker)
     await worker.gateway.reconcile_receipts()
     await resume(maker)
     await worker.tick()
     async with maker() as db:
         assert (await db.get(GenerationOperation, "job")).state == "succeeded"
     assert transport.sends == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("state,reason", [("cancelled", "owner_cancelled"), ("held", "restore_reapproval_required"),
-    ("needs_attention", "execution_failed")])
-async def test_recovery_does_not_revive_terminal_or_restored_work(maker, state, reason):
-    await prepare(maker)
-    async with maker.begin() as db:
-        job = await db.get(GenerationOperation, "job")
-        job.state, job.reason = state, reason
-    with pytest.raises(Held):
-        await resume(maker)

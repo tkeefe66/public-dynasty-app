@@ -33,12 +33,8 @@ UNRESOLVED_OUTCOMES = (*UNRESOLVED, "abandoned")
 FREE_REFRESH_KINDS = ("refresh", "analyst_refresh")
 # A failed attempt closed by self-repair so the same content can be written again.
 REWRITE = "rewrite_after_failed_check"
-
-
-def failed_data_refresh(job: GenerationOperation) -> bool:
-    """A stopped free data collection can be retried after an explicit review."""
-    return (job.kind in FREE_REFRESH_KINDS
-            and job.state == "needs_attention" and job.reason == "execution_failed")
+# One closed because the owner pressed Try again: the count of tries restarts.
+OWNER_RETRY = "owner_try_again"
 
 
 async def require_actor(db, job: GenerationOperation):
@@ -177,7 +173,7 @@ async def claim_operation(db, worker_id: str, *, now: int | None = None, capabil
         query = query.where(GenerationOperation.kind == "generation")
     from app.services.generation.provider_control import account_alias, account_control
     provider = await account_control(db, "anthropic", account_alias("anthropic"))
-    if control.hold or provider.hold or provider.cooldown_until > now:
+    if control.hold or provider.cooldown_until > now:
         query = query.where(GenerationOperation.kind.in_(("refresh", "analyst_refresh")))
     job = await db.scalar(query.order_by(GenerationOperation.created_at).with_for_update(skip_locked=True).limit(1))
     if job:
@@ -232,6 +228,16 @@ async def cancel(db, operation_id, actor, reason):
     return job
 
 
+async def reoffer(db, job):
+    """Offer a closed job's content for writing again now, if it is still wanted."""
+    rows = (await db.scalars(select(GenerationCandidate).where(
+        GenerationCandidate.key == job.candidate_key if job.candidate_key else
+        GenerationCandidate.subject == job.subject))).all()
+    for row in rows:
+        if not row.hold:
+            row.eligible_at = stamp()
+
+
 async def authorize_candidate(db, candidate_key, *, actor_id, actor_kind,
                               reason, authorization_key):
     control = await lock_control(db)
@@ -255,12 +261,6 @@ async def authorize_candidate(db, candidate_key, *, actor_id, actor_kind,
         raise Held("feature_paused")
     if actor_kind == "scheduler" and feature["mode"] != "automatic":
         raise Held("manual_only")
-    if actor_kind == "scheduler":
-        from app.services.generation.candidate_status import (
-            replacement_requires_approval,
-        )
-        if await replacement_requires_approval(db, candidate.subject, candidate.event):
-            raise Held("manual_approval_required")
     recap_episode = None
     if candidate.feature == "recap_video":
         from app.services.recap_video.workflow import require_script_preflight
@@ -270,49 +270,18 @@ async def authorize_candidate(db, candidate_key, *, actor_id, actor_kind,
     if candidate.feature == "analyst":
         from app.services.recap_video.readiness import require_readiness
         recap_episode = await require_readiness(db, candidate.series_id, json.loads(candidate.payload_json),
-            league_id=candidate.league_id, allow_current_admission=actor_kind == "admin",
-            automatic=actor_kind == "scheduler")
+            league_id=candidate.league_id, automatic=actor_kind == "scheduler")
     pending = await db.scalar(select(GenerationOperation).where(
         GenerationOperation.subject == candidate.subject,
         GenerationOperation.state.in_(("queued", "running", "held", "needs_attention"))))
     if pending:
         if pending.request_digest != candidate.digest:
-            raise Held("An existing job has different facts; resolve it before approving replacement work")
+            raise Held("already_being_written")
         return pending
-    unresolved = await db.scalar(select(ProviderAttempt.id).join(
-        GenerationOperation, GenerationOperation.id == ProviderAttempt.operation_id).where(
-            GenerationOperation.subject == candidate.subject,
-            ProviderAttempt.state.in_(UNRESOLVED_OUTCOMES)).limit(1))
-    if unresolved:
-        from app.services.generation.analyst_saved_draft import is_repair, require_source
-        if not is_repair(candidate):
-            raise Held("provider_outcome_unknown")
-        proposal = await require_source(db, candidate, actor_id)
-        unknown_ids = set((await db.scalars(select(ProviderAttempt.id).join(
-            GenerationOperation, GenerationOperation.id == ProviderAttempt.operation_id).where(
-                GenerationOperation.subject == candidate.subject,
-                ProviderAttempt.state.in_(UNRESOLVED_OUTCOMES)))).all())
-        if unknown_ids != set(proposal["source"].get("unknown_attempt_ids", [])):
-            raise Held("provider_outcome_unknown")
     from app.services.generation.models import ArtifactHead
     head = await db.get(ArtifactHead, candidate.subject)
-    if head and head.hold:
-        raise Held(head.hold)
     connection = await db.get(YahooConnection, actor_id) if ".l." in candidate.league_id else None
-    from app.services.generation.analyst_saved_draft import (
-        bind_authorization,
-        is_repair,
-    )
-    if is_repair(candidate):
-        await bind_authorization(db, candidate, actor_id, actor_kind, authorization_key, settings)
     max_calls = feature['max_calls']
-    correction = json.loads(candidate.payload_json).get('automatic_recap_correction')
-    if correction:
-        from app.services.recap_video.automatic_correction import allowance
-        remaining = await allowance(db, candidate.subject, correction['root_operation_id'])
-        max_calls = min(max_calls, remaining - remaining % 2)
-        if max_calls < 2:
-            raise Held('recap_correction_allowance_exhausted')
     row = GenerationOperation(kind="generation", league_id=candidate.league_id,
         series_id=candidate.series_id, feature=candidate.feature, subject=candidate.subject,
         authorization_key=authorization_key, active_key="generate:" + candidate.subject,
@@ -340,20 +309,9 @@ async def authorize_candidate(db, candidate_key, *, actor_id, actor_kind,
 
 
 async def attention(db, operation_id, generation, code):
-    control = await lock_control(db)
+    await lock_control(db)
     job = await require_owner(db, operation_id, generation)
     job.state = "needs_attention"
     job.reason = code
     job.updated_at = stamp()
-    if job.kind == "generation":
-        breakers = json.loads(control.breakers_json)
-        item = breakers.setdefault(job.feature, {"failures": 0, "open": False})
-        item["failures"] += 1
-        settings = await resolve_policy(db, job.series_id)
-        was_open = item["open"]
-        item["open"] = item["open"] or item["failures"] >= settings["policy"]["breaker_failures"]
-        if item["open"] and not was_open:
-            from app.services.generation.self_repair import note_breaker_opened
-            note_breaker_opened(item, job.updated_at)
-        control.breakers_json = dump(breakers)
     return job

@@ -9,7 +9,6 @@ from app.services.generation.models import (
     ContentArtifact,
     GenerationOutbox,
     ProviderAttempt,
-    stamp,
 )
 from app.services.generation.store import (
     Held,
@@ -35,9 +34,7 @@ async def import_artifact(db, *, series_id, league_id, feature, subject, payload
         ContentArtifact.subject == subject, ContentArtifact.revision == revision))
     head = await db.get(ArtifactHead, subject)
     if previous:
-        if previous.digest != digest(payload) and head:
-            head.hold = "legacy_artifact_conflict"
-        return previous
+        return previous  # The saved revision is the record; a differing file changes nothing.
     row = ContentArtifact(series_id=series_id, league_id=league_id, feature=feature,
         subject=subject, revision=revision, payload_json=dump(payload), digest=digest(payload),
         facts_json=dump({"target": target, "facts": facts or {}}), provenance="legacy_unreviewed")
@@ -78,32 +75,19 @@ async def save_artifact(db, operation_id, generation, validated):
             or validated.snapshot_digest != job.request_digest):
         raise Held("validation_changed")
     attempts = (await db.scalars(select(ProviderAttempt).where(
-        ProviderAttempt.operation_id == job.id).order_by(ProviderAttempt.stage))).all()
+        ProviderAttempt.operation_id == job.id, ProviderAttempt.stage > 0)
+        .order_by(ProviderAttempt.stage))).all()
     if not attempts or len(attempts) != validated.stages or len(attempts) != job.calls:
         raise Held("validation_checkpoints_missing")
-    if job.feature == "analyst":
-        from app.services.generation.analyst_review_recovery import publication_attempts
-        attempts = await publication_attempts(db, job, validated.payload, attempts)
     if any(a.state != "received" or a.usage_state != "known" or a.error_code for a in attempts):
         raise Held("validation_checkpoints_missing")
     payload = validated.payload
     await require_actor(db, job)
-    from app.services.generation.analyst_saved_draft import (
-        is_repair,
-        require_execution,
-        require_publication,
-    )
-    if is_repair(job):
-        await require_execution(db, job)
-        require_publication(job, payload, attempts)
     if job.feature == "recap_video":
         from app.services.recap_video.contracts import require_approved_script, require_script_inputs
         saved = json.loads(job.payload_json)
         await require_script_inputs(db, job.series_id, job.league_id, saved)
         require_approved_script(payload, saved, attempts)
-    if job.feature == "analyst":
-        from app.services.recap_video.readiness import require_readiness
-        await require_readiness(db, job.series_id, json.loads(job.payload_json), league_id=job.league_id)
     policy = await resolve_policy(db, job.series_id)
     if policy["blocked_by"]:
         raise Held(policy["blocked_by"][0])
@@ -121,18 +105,14 @@ async def save_artifact(db, operation_id, generation, validated):
     if not season or not season.verified_at or not supports_feature(
             paid_capabilities(json.loads(season.capabilities_json)), season.provider, job.feature):
         raise Held("capability_unknown_or_unsupported")
-    if job.actor_kind == "scheduler":
-        from app.services.generation.planner import automatic_eligibility
-        reason = await automatic_eligibility(db, season, job.feature, json.loads(job.payload_json), stamp())
-        if reason:
-            raise Held(reason)
+    # Finished writing is always saved. What may be written was decided before
+    # the first request; a limit or a data change since then is no reason to
+    # throw away what was paid for.
     if not control.epoch or job.epoch != control.epoch:
         raise Held("restore_quarantine")
     head = await db.get(ArtifactHead, job.subject)
     if (head.artifact_id if head else "") != job.expected_artifact:
         raise Held("artifact_revision_changed")
-    if head and head.hold:
-        raise Held(head.hold)
     # Superseded unprojected corrections retain their immutable revision slots.
     revision = 1 + (await db.scalar(select(func.max(ContentArtifact.revision)).where(
         ContentArtifact.subject == job.subject)) or 0)
@@ -156,13 +136,5 @@ async def save_artifact(db, operation_id, generation, validated):
     if job.feature != "recap_video":
         db.add(GenerationOutbox(key="artifact:" + row.id, kind="artifact",
             payload_json=dump({"artifact_id": row.id, "expected_artifact": job.expected_artifact})))
-    breakers = json.loads(control.breakers_json)
-    # A successful already-running operation must not silently close an open breaker.
-    breaker = breakers.setdefault(job.feature, {"failures": 0, "open": False})
-    if not breaker["open"]:
-        breaker["failures"] = 0
-        from app.services.generation.self_repair import note_breaker_success
-        note_breaker_success(breaker)
-    control.breakers_json = dump(breakers)
     await finish(db, job.id, generation)
     return row

@@ -82,23 +82,13 @@ def validate(feature, result, facts, raw=None):
 
 
 async def generate(job, gateway):
-    if job.feature == "analyst":
-        from app.services.generation.analyst_review_recovery import generate_recovery
-        recovered = await generate_recovery(job, gateway)
-        if recovered is not None:
-            return recovered
     saved = json.loads(job.payload_json)
     policy = json.loads(job.policy_json)["policy"]["features"][job.feature]
     managed = ManagedClient(gateway, job.id, job.generation, asyncio.get_running_loop(), policy["max_tokens"])
-    if saved.get("correction_base") and not saved.get('automatic_recap_correction'):
-        managed.correction = ("Revise only the requested issue, preserving other claims and using only the saved facts. "
-            "Do not invent facts to satisfy the correction. Requested correction: " + saved["correction_reason"]
-            + "\nPrevious content:\n" + json.dumps(saved["previous_content"]))
     kwargs = {"model": policy["model"], "client": managed}
     legacy_repair = False
     grounded_review = True
     grounding_version = None
-    repair = saved.get("saved_draft_repair")
     if job.feature == "analyst":
         from sqlalchemy import select
 
@@ -108,7 +98,7 @@ async def generate(job, gateway):
         # exists. Gateway still checks every complete request digest on replay.
         async with gateway.maker() as db:
             requests = (await db.scalars(select(ProviderAttempt.request_json).where(
-                ProviderAttempt.operation_id == job.id).order_by(ProviderAttempt.stage))).all()
+                ProviderAttempt.operation_id == job.id, ProviderAttempt.stage > 0).order_by(ProviderAttempt.stage))).all()
         legacy_repair = any(json.loads(request).get("tool_choice", {}).get("name") == "submit_recap_edits"
                             for request in requests)
         if requests:
@@ -119,9 +109,6 @@ async def generate(job, gateway):
                 if isinstance(system, list) and any(
                     isinstance(block, dict) and isinstance(block.get("text"), str)
                     and block["text"].startswith(version + "\n") for block in system)), None)
-            grounded_review = grounding_version is not None
-        if repair:
-            grounding_version = repair["grounding_version"]
             grounded_review = grounding_version is not None
 
     def run():
@@ -143,9 +130,7 @@ async def generate(job, gateway):
                                 max_calls=job.max_calls)
             arguments = {"lore": edition.get("lore"),
                 "outlook": ArchivedPacket(edition["outlook"]) if edition.get("outlook") else None}
-            markdown = (writer.repair_saved(ArchivedPacket(edition["facts"]), repair["draft"],
-                repair["findings"], **arguments) if repair
-                else writer.write(ArchivedPacket(edition["facts"]), **arguments))
+            markdown = writer.write(ArchivedPacket(edition["facts"]), **arguments)
             context = edition["facts"].get("player_context", {})
             return {**edition, "markdown": markdown, "edition_type": "roast",
                 "model": policy["model"], "generated_at": datetime.now(UTC).isoformat(),

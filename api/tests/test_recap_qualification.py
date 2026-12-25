@@ -15,7 +15,7 @@ def test_qualification_counts_distinct_current_successful_episodes():
 @pytest.mark.asyncio
 async def test_absent_calibration_never_enables_automatic_media(maker):
     # Mutation: feature mode or cap-save alone grants rollout authority.
-    from app.services.recap_video.corrections import qualification_status
+    from app.services.recap_video.qualification import qualification_status
     async with maker() as db:
         status = await qualification_status(db, 'series', 2026)
     assert not status['automatic'] and status['passed'] == 0
@@ -74,6 +74,8 @@ async def qualified_series(maker,tmp_path,monkeypatch,*,review_target=True):
     monkeypatch.setattr(q,'current_versions',lambda:{'source':'1','template':'1','narrator':'v8','review':'1'})
     async with maker.begin() as db:
         db.add(m.RecapPublicationControl(id='global',epoch='test-serving',reconciliation_digest='test',quarantined=False))
+        from app.services.analyst_store import AnalystStore
+        AnalystStore(tmp_path).save('synthetic',json.loads((await db.get(ContentArtifact,'article')).payload_json))
         db.add(m.RecapShareDecision(scope='series:series',allowed=True,opted_out=False))
         policy=await db.get(GenerationPolicy,'app')
         value=json.loads(policy.value_json)
@@ -258,7 +260,6 @@ async def test_standing_policy_attaches_initial_article_but_never_reverses_revie
     # Mutation: reject every existing article, allow revised media, or ignore consent CAS.
     from app.services.recap_video import publication as p,qualification as q,workflow
     from app.services.generation import recap_models as m
-    from app.services.generation.models import ContentArtifact
     from app.services.generation.store import digest,resolve_policy
     ident,mid=await qualified_series(maker,tmp_path,monkeypatch)
     async def verified(*args):return {'id':'synthetic-new-media'},'script'
@@ -367,7 +368,7 @@ async def recovered_fourth(maker,tmp_path,monkeypatch):
     """Three prior reviews plus a real adopted take and completed free chain."""
     import hashlib
     from app.services.recap_video import workflow,storage,publication as p
-    from app.services.recap_video.admin_actions import apply_action,episode_view
+    from app.services.recap_video.recovery import recovered_audio_plan,adopt_recovered_audio
     from app.services.generation import recap_models as m
     from app.services.generation.models import stamp
     from app.services.generation.store import digest,resolve_policy
@@ -390,12 +391,11 @@ async def recovered_fourth(maker,tmp_path,monkeypatch):
             'audio_sha256':asset.digest,'audio_size':5,'asset':{'asset_id':asset.id,'digest':asset.digest,'size':5}})
         db.add(m.RecapBudgetPlan(id='fourth-plan',episode_id=ident,series_id='series',plan_key='fourth',digest='fourth'))
         db.add(m.RecapBudgetAllocation(id='fourth-allocation',plan_id='fourth-plan',attempt_id=attempt.id,key='narrate',category='video',operation_id='job',month_key='2026-10',max_microusd=100,outstanding_microusd=100,rate_json='{}'))
-        view=await episode_view(db,ident)
     class Store:
         def read_range(self,*args):return b'audio'
     monkeypatch.setattr(storage,'configured_store',lambda:Store())
     async with maker.begin() as db:
-        await apply_action(db,ident,actor_id='owner',expected_revision=view['revision'],action='resume_recovered_audio',reason='Review exact recovered audio')
+        await adopt_recovered_audio(db,ident,await recovered_audio_plan(db,ident,verify_bytes=True),actor_id='owner',reason='Review exact recovered audio')
     for kind in ('speech_check','render','media_check'):
         async with maker.begin() as db:
             lease=await workflow.claim_stage(db,'worker',{kind},stamp())
@@ -473,7 +473,7 @@ async def test_recovered_target_revalidates_after_review_at_selection_and_projec
         if change=='binding':(await db.get(m.RecapStage,mid)).evidence_json='{"qa":"new measurement"}'
         if change=='policy':
             row=await db.get(GenerationPolicy,'app')
-            value=json.loads(row.value_json);value['features']['recap_video']['paused']=True;row.value_json=dump(value)
+            value=json.loads(row.value_json);value['paused']=True;row.value_json=dump(value)
     async with maker.begin() as db:
         async def action():
             if boundary=='selection':return await p.select_publication(db,ident,0,mid,proof)
@@ -503,7 +503,7 @@ async def test_manual_selection_is_idempotent_under_automatic_ticks(maker,tmp_pa
         (await db.get(m.RecapEpisode,ident)).lifecycle='review'
         if projection=='held':
             policy=await db.get(GenerationPolicy,'app')
-            value=json.loads(policy.value_json);value['features']['recap_video']['paused']=True
+            value=json.loads(policy.value_json);value['paused']=True
             policy.value_json=dump(value)
     if projection!='pending':
         async with maker.begin() as db:

@@ -84,8 +84,8 @@ async def finish(maker, scope, token, now, observations, recipient):
             elif item['status'] == 'pending' and count >= 2:
                 video_stalled = item.get('proof') and item.get('video', {}).get('enabled')
                 item.update(status='help', reason='enabled_video_stalled' if video_stalled else 'eligible_recap_stalled',
-                            action='Review saved video preparation and publication in Admin; no additional AI calls are authorized'
-                            if video_stalled else 'Investigate saved work; no additional AI calls are authorized')
+                            action='The written recap is readable; its video has not been published.' if video_stalled else
+                            'This recap is late. The app keeps trying by itself; Admin lists it if every try fails.')
             # A hold that the next free import may clear is mailed only once it
             # has outlasted the same two checks a stalled recap gets.
             standing = (old.get('status') == 'help' and old.get('reason') == item.get('reason'))

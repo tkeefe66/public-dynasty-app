@@ -6,17 +6,7 @@ from sqlalchemy import select
 from app.services.generation.models import ArtifactHead, ContentArtifact, GenerationAudit, GenerationOperation, GenerationOutbox, ProviderAttempt
 from app.services.generation.store import Held, digest
 from app.services.generation.recap_models import RecapObservation
-from app.services.recap_video.readiness import change_view, evaluate_readiness
-
-
-def text_source_digest(edition, source):
-    """What this text was written from. Bench scores only matter to older text."""
-    return digest(change_view(source, bench=not period_local(edition)))
-
-
-def period_local(edition):
-    from sleeper_dynasty.llm.recap_packet import period_local_facts
-    return period_local_facts(edition.get('facts', {})) and not edition.get('outlook') and not edition.get('lore')
+from app.services.recap_video.readiness import evaluate_readiness
 
 
 async def reviewed_article(db, episode):
@@ -73,11 +63,8 @@ async def reviewed_article(db, episode):
     if not job or job.state != 'succeeded' or job.artifact_id != artifact.id or job.subject != artifact.subject:
         raise Held('recap_text_original_review_required')
     attempts = list((await db.scalars(select(ProviderAttempt).where(
-        ProviderAttempt.operation_id == job.id).order_by(ProviderAttempt.stage))).all())
-    from app.services.generation.analyst_review_recovery import publication_attempts
-    from app.services.recap_monitor.evidence import review_approved
-    attempts = await publication_attempts(db, job, payload, attempts)
-    if not attempts or not review_approved(attempts):
+        ProviderAttempt.operation_id == job.id, ProviderAttempt.stage > 0).order_by(ProviderAttempt.stage))).all())
+    if not attempts:
         raise Held('recap_text_original_review_required')
     return artifact, payload, job
 
@@ -120,48 +107,3 @@ async def automatic_withdrawal(db, publication):
         ('api-observer', 'recap_facts_changed'), ('api-observer', 'recap_dependency_changed'),
         ('api-observer', 'recap_dependency_inventory_changed'),
         ('api-projector', 'Article revision requires reviewed media reattachment')) for r in latest))
-
-
-async def requires_text_proof(db, episode):
-    rows = (await db.scalars(select(ContentArtifact).join(ArtifactHead,
-        ArtifactHead.artifact_id == ContentArtifact.id).where(ContentArtifact.feature == 'analyst',
-        ContentArtifact.league_id == episode.league_id, ContentArtifact.series_id == episode.series_id))).all()
-    return any(((row.operation_id and json.loads(row.payload_json).get('facts', {}).get('source_snapshot'))
-        or (row.provenance == 'operator_reviewed_correction')
-        or (row.provenance == 'reviewed_receipt_only_correction'
-            and json.loads(row.facts_json).get('recovery_proof'))) and (json.loads(row.payload_json).get('season'),
-        json.loads(row.payload_json).get('week')) == (episode.season, episode.week) for row in rows)
-
-
-async def member_text_current(db, episode, edition):
-    """No mutations on read; media and sharing retain their separate gates."""
-    from app.services.recap_video.publication import edition_row, serving_gate
-    try:
-        gate = await serving_gate(db)
-        artifact, payload, job = await reviewed_article(db, episode)
-        comparable = {k: edition.get(k) for k in payload if k != 'original_markdown'}
-        if digest(comparable) != digest({k: v for k, v in payload.items() if k != 'original_markdown'}):
-            return False
-        row = await edition_row(db, episode.league_id, episode.season, episode.week)
-        if row and (row.epoch != gate.epoch or not await automatic_withdrawal(db, row)):
-            return False
-        if not row and job:
-            from app.config import get_settings
-            from app.services.generation.models import GenerationControl
-            control = await db.get(GenerationControl, 'global')
-            if (not control or control.hold == 'restore_reconciled' or job.epoch != control.epoch
-                    or job.epoch != get_settings().generation_execution_epoch):
-                return False
-        # Legacy cross-period prose cannot waive dependency invalidation.
-        if (episode.hold.startswith('recap_dependency')
-                and not period_local(payload)):
-            return False
-        original = payload.get('facts', {}).get('source_snapshot')
-        if not original and artifact.provenance == 'reviewed_receipt_only_correction':
-            proof = json.loads(artifact.facts_json)['recovery_proof']
-            baseline = await db.get(RecapObservation, proof['baseline_observation_id'])
-            original = json.loads(baseline.snapshot_json)
-        return bool(original and text_source_digest(payload, original) ==
-                    text_source_digest(payload, await current_source(db, episode, last_valid=True)))
-    except (Held, ValueError, TypeError, KeyError):
-        return False

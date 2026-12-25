@@ -11,6 +11,7 @@ from app.db.models import User
 from app.services.generation.candidate_status import completed_candidate_keys
 from app.services.generation.commands import (
     LEASE_SECONDS,
+    OWNER_RETRY,
     REWRITE,
     attention,
     authorize_candidate,
@@ -39,6 +40,8 @@ from app.services.generation.transport import AnthropicTransport
 log = logging.getLogger(__name__)
 
 
+BUSY = ("concurrency_busy", "series_concurrency_busy", "provider_cooldown", "worker_draining",
+        "provider_unavailable", "provider_key_missing")
 _not_written: dict[str, str] = {}
 
 
@@ -81,7 +84,6 @@ async def automatic_candidates(db, *, rotate=False):
             continue
         from app.services.generation.planner import automatic_eligibility
         season = await db.get(LeagueSeason, candidate.league_id)
-        import json
         refused = "league_season_missing" if not season else await automatic_eligibility(
             db, season, candidate.feature, json.loads(candidate.payload_json), stamp())
         if refused:
@@ -90,11 +92,11 @@ async def automatic_candidates(db, *, rotate=False):
         # A paid narrative is generated once per semantic event. Refreshes,
         # model changes and prompt edits never create a new authorization.
         key = "automatic:" + digest([candidate.subject, candidate.event])
-        # Self-repair closes a story or blurb that failed its content check so
-        # it can be written again; each such closure earns exactly one new key.
+        # Content closed so it can be written again (by self-repair, or by the
+        # owner's Try again) earns exactly one new key per closure.
         rewrites = await db.scalar(select(func.count()).select_from(GenerationOperation).where(
             GenerationOperation.subject == candidate.subject, GenerationOperation.state == "cancelled",
-            GenerationOperation.reason == REWRITE))
+            GenerationOperation.reason.in_((REWRITE, OWNER_RETRY))))
         if rewrites:
             key += f":rewrite{rewrites}"
         if await db.scalar(select(GenerationOperation.id).where(GenerationOperation.authorization_key == key)):
@@ -260,8 +262,7 @@ class Worker:
                 async with self.maker.begin() as db:
                     await lock_control(db)
                     row = await require_owner(db, job.id, job.generation)
-                    if code not in ("concurrency_busy", "series_concurrency_busy", "provider_cooldown",
-                                    "worker_draining", "results_not_ready", "yahoo_rate_limited"):
+                    if code not in (*BUSY, "results_not_ready", "yahoo_rate_limited"):
                         from app.services.generation.failure_ledger import record
                         try:
                             async with db.begin_nested():
@@ -272,15 +273,11 @@ class Worker:
                         pass
                     elif throttled and await defer_refresh(db, row, throttled):
                         pass
-                    elif (row.feature == 'analyst'
-                          and json.loads(row.payload_json).get('automatic_recap_correction')
-                          and code == 'recap_text_source_unavailable'):
-                        # Reuse settled receipts once qualified source evidence
-                        # returns. Never turn an uncertain provider send into a retry.
-                        row.state, row.reason = 'queued', code
-                        row.next_attempt_at = stamp() + 60
-                    elif code in ("concurrency_busy", "series_concurrency_busy", "provider_cooldown", "worker_draining"):
+                    elif code in BUSY:
+                        # Not a failure: the same step runs again when the
+                        # writing service, or this worker, is free.
                         row.state, row.reason = "queued", code
+                        row.next_attempt_at = stamp() + 60
                     elif code == "publication_failed" or isinstance(exc, Held) and code not in (
                             "provider_outcome_unknown", "response_invalid", "pricing_unknown",
                             "provider_rejected", "attempt_allowance_exhausted"):

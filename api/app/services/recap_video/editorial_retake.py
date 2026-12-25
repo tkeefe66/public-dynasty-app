@@ -5,9 +5,9 @@ from types import SimpleNamespace
 from sqlalchemy import select
 
 from app.config import get_settings
-from app.services.generation.models import ArtifactHead, ContentArtifact, GenerationAudit, GenerationOperation, stamp
+from app.services.generation.models import ArtifactHead, ContentArtifact, GenerationAudit, GenerationOperation
 from app.services.generation.recap_models import RecapEpisode, RecapProviderAttempt
-from app.services.generation.store import Held, digest, dump, lock_control, resolve_policy
+from app.services.generation.store import Held, digest, lock_control, resolve_policy
 from app.services.recap_video.qualification import require_admin_actor
 
 
@@ -77,80 +77,6 @@ async def quote(db, episode_id, script, maximum):
     except ValueError:
         raise Held('retake_approval_ceiling_exceeded') from None
     return dict(request=request,rate_snapshot=approved['rate_snapshot'],max_microusd=price)
-
-
-async def preview_retake(db, *, artifact_id, script, semantic_review, maximum_microusd, actor_id, reason):
-    from app.services.recap_video.editorial import _validate
-    if not reason.strip(): raise Held('retake_reason_required')
-    artifact, job, episode, _, proof = await context(db,artifact_id,actor_id)
-    saved = json.loads(job.payload_json)
-    script = _validate(script,semantic_review,saved)
-    paid = await quote(db,episode.episode_id,script,maximum_microusd)
-    manifest = dict(source=proof,script=script,semantic_review=semantic_review,saved=saved,paid=paid,
-        episode_id=episode.episode_id,maximum_microusd=maximum_microusd,expires_at=stamp()+900)
-    row = GenerationAudit(actor_id=actor_id,action='recap_editorial_retake_preview',target=artifact.id,
-        reason=reason,after_json=dump(manifest))
-    db.add(row); await db.flush()
-    return dict(preview_id=row.id,digest=digest(manifest),requests=1,maximum_microusd=paid['max_microusd'],new_writer_calls=0)
-
-
-async def apply_retake(db, *, preview_id, preview_digest, actor_id, reason):
-    from app.services.recap_video.editorial import _validate
-    from app.services.recap_video.workflow import start_media
-    from app.services.generation.recap_budget import reserve_plan
-    await require_admin_actor(db,actor_id); await lock_control(db)
-    preview = await db.get(GenerationAudit,preview_id)
-    if (not preview or preview.action != 'recap_editorial_retake_preview' or preview.actor_id != actor_id
-            or not reason.strip()): raise Held('retake_preview_invalid')
-    manifest = json.loads(preview.after_json)
-    if digest(manifest) != preview_digest: raise Held('retake_preview_changed')
-    existing = await db.scalar(select(GenerationOperation).where(GenerationOperation.authorization_key == 'retake:'+preview_id))
-    if existing:
-        artifact = await db.get(ContentArtifact,existing.artifact_id)
-        await require_retake_artifact(db,artifact)
-        return result(artifact,manifest)
-    if manifest['expires_at'] <= stamp(): raise Held('retake_preview_expired')
-    old, old_job, episode, rows, proof = await context(db,preview.target,actor_id)
-    if proof != manifest['source'] or json.loads(old_job.payload_json) != manifest['saved']:
-        raise Held('retake_preview_changed')
-    script = _validate(manifest['script'],manifest['semantic_review'],manifest['saved'])
-    if await quote(db,episode.episode_id,script,manifest['maximum_microusd']) != manifest['paid']:
-        raise Held('retake_price_changed')
-    authority = GenerationAudit(actor_id=actor_id,action='recap_editorial_retake_approved',target=old.id,
-        reason=reason,after_json=dump(dict(preview_id=preview_id,preview_digest=preview_digest)))
-    db.add(authority); await db.flush()
-    job = GenerationOperation(kind='recap_editorial',feature='recap_video',league_id=old.league_id,
-        series_id=old.series_id,subject=old.subject,actor_id=actor_id,actor_kind='admin',state='succeeded',
-        authorization_key='retake:'+preview_id,request_digest=digest(manifest['saved']),payload_json=dump(manifest['saved']),
-        policy_json=old_job.policy_json,connection_generation=old_job.connection_generation,epoch=old_job.epoch,
-        calls=0,max_calls=0,reason='editorial_retake_reviewed')
-    db.add(job); await db.flush()
-    payload = {**json.loads(old.payload_json),'script':script,'editorial_authority_id':authority.id}
-    artifact = ContentArtifact(operation_id=job.id,series_id=old.series_id,league_id=old.league_id,
-        feature=old.feature,subject=old.subject,revision=old.revision+1,payload_json=dump(payload),digest=digest(payload),
-        facts_json=dump(manifest['saved']),provenance='editorial_reviewed')
-    db.add(artifact); await db.flush(); job.artifact_id=artifact.id
-    head = await db.get(ArtifactHead,old.subject)
-    head.artifact_id,head.revision=artifact.id,artifact.revision
-    authority.after_json=dump(dict(preview_id=preview_id,preview_digest=preview_digest,artifact_id=artifact.id,
-        artifact_digest=artifact.digest,operation_id=job.id))
-    fresh = await start_media(db,artifact.id)
-    narration = [r for r in fresh if r.kind=='narrate']
-    if len(narration)!=1 or json.loads(narration[0].input_json)['paid']!=manifest['paid']:
-        raise Held('retake_request_changed')
-    await reserve_plan(db,episode.episode_id,old.series_id,'media:'+artifact.id,[dict(key=narration[0].id,
-        category='video',operation_id=narration[0].id,max_microusd=manifest['paid']['max_microusd'],
-        rate_snapshot=manifest['paid']['rate_snapshot'])],stamp())
-    from app.services.generation.recap_models import RecapRecovery
-    for row in rows:
-        if row.state != 'succeeded':
-            db.add(RecapRecovery(episode_id=episode.episode_id,stage_id=row.id,action='editorial_retake_superseded',
-                actor_id=actor_id,reason=reason,before_json=dump(dict(approval_id=authority.id,state=row.state,generation=row.generation))))
-            row.state,row.reason,row.lease_until='cancelled','editorial_retake_superseded',0
-            row.generation+=1
-    episode.lifecycle='narration'
-    await db.flush()
-    return result(artifact,manifest)
 
 
 def result(artifact,manifest):

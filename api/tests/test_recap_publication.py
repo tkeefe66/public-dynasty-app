@@ -1,5 +1,6 @@
 """Public authority fixtures retain old files to detect fallback and resurrection."""
 import asyncio
+import json
 import hashlib
 import importlib
 from types import SimpleNamespace
@@ -131,15 +132,15 @@ def test_restore_hold_blocks_old_tokens_even_when_generation_pause_does_not(clie
     assert client.get(published_fixture.url).status_code == 503
 
 
-def test_corrected_legacy_article_hides_old_media_and_authenticated_archive(client, published_fixture):
+def test_a_corrected_recap_stays_readable_and_drops_its_old_video(client, published_fixture):
     # Mutation: article revision changes but retained selected media stays visible.
     from app.services.analyst_store import AnalystStore
     archive = AnalystStore(get_cache_dir())
     edition = archive.published_editions('test')[0]
     archive.save_correction('test', {**edition, 'markdown':'New score'}, 'Correct score')
-    assert client.get(published_fixture.url).json()['status'] == 'withdrawn'
+    assert client.get(published_fixture.url).json()['status'] == 'published'
     assert client.get(published_fixture.media_url).status_code == 404
-    assert client.get('/api/league/test/analyst').json()['editions'] == []
+    assert [e['markdown'] for e in client.get('/api/league/test/analyst').json()['editions']] == ['New score']
 
 
 def test_current_db_revoke_and_guessed_private_assets_fail_closed(client, published_fixture):
@@ -253,6 +254,9 @@ async def ready_article(maker, tmp_path, monkeypatch):
     async with maker.begin() as db:
         db.add(RecapPublicationControl(id='global', epoch='test-serving', reconciliation_digest='synthetic-inventory', quarantined=False))
         db.add(RecapShareDecision(scope='series:series', allowed=True, opted_out=False))
+        from app.services.analyst_store import AnalystStore
+        from app.services.generation.models import ContentArtifact
+        AnalystStore(tmp_path).save('synthetic', json.loads((await db.get(ContentArtifact, 'article')).payload_json))
     return ident
 
 
@@ -388,50 +392,6 @@ async def test_article_without_video_remains_readable_through_global_pause(maker
 
 
 @pytest.mark.asyncio
-async def test_unshared_article_correction_hold_hides_archive_before_media_publication(maker,tmp_path,monkeypatch):
-    # Mutation: no publication row means a corrected/withdrawn article remains visible.
-    import json
-    from app.routes.analyst import analyst_archive
-    from app.services.analyst_store import AnalystStore
-    from app.services.generation.models import ContentArtifact
-    from app.services.generation.recap_models import RecapEpisode
-    from app.services.recap_video.corrections import invalidate_episode
-    ident = await ready_article(maker,tmp_path,monkeypatch)
-    async with maker.begin() as db:
-        article = json.loads((await db.get(ContentArtifact,'article')).payload_json)
-    AnalystStore(tmp_path).save('synthetic',article)
-    async with maker.begin() as db:
-        assert len((await analyst_archive('synthetic',db))['editions']) == 1
-        episode = await db.get(RecapEpisode,ident)
-        await invalidate_episode(db,episode,'recap_editorial_correction_required',actor_id='admin')
-    async with maker() as db:
-        assert (await analyst_archive('synthetic',db))['editions'] == []
-
-
-@pytest.mark.asyncio
-async def test_authenticated_reader_never_returns_stale_file_beside_current_managed_authority(maker,tmp_path,monkeypatch):
-    # Mutation: validate DB source but still return a different filesystem article.
-    from app.routes.analyst import analyst_archive
-    from app.services.analyst_store import AnalystStore
-    from app.services.recap_video import publication as p
-    from app.services.generation.models import ContentArtifact
-    import json
-    ident = await ready_article(maker,tmp_path,monkeypatch)
-    async with maker.begin() as db:
-        approval = await approve_current(db,ident,0,None,reviewer=SimpleNamespace(id='admin',is_admin=True),reason='Review')
-    async with maker.begin() as db:
-        await p.select_publication(db,ident,0,None,approval)
-        article = json.loads((await db.get(ContentArtifact,'article')).payload_json)
-    AnalystStore(tmp_path).save('synthetic',article)
-    async with maker() as db:
-        assert (await analyst_archive('synthetic',db))['editions'][0]['markdown'] == 'Correct published roast.'
-    AnalystStore(tmp_path).edition_path('synthetic',2026,4).write_text(json.dumps({**article,'markdown':'Stale filesystem article'}))
-    async with maker() as db:
-        editions = (await analyst_archive('synthetic',db))['editions']
-        assert not editions or all(item['markdown'] == 'Correct published roast.' for item in editions)
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize('change', ['article','facts','source','policy','epoch','revoke','future'])
 async def test_selection_rechecks_current_authority_after_review(maker, tmp_path, monkeypatch, change):
     # Mutation: trust an old preview approval after any bound authority changes.
@@ -515,7 +475,6 @@ async def test_member_http_consent_before_selection_is_independent_of_future_per
     from app.main import app
     from app.db.session import get_db
     from app.auth.deps import require_league_member
-    from app.services.recap_video import publication as p
     from app.services.generation.recap_models import RecapPublication, RecapPublicationApproval, RecapPublicationSelection, RecapShareDecision
     from sqlalchemy import select
     ident = await ready_article(maker,tmp_path,monkeypatch)
@@ -613,44 +572,36 @@ async def test_projector_rechecks_current_media_authority_without_storage_io(mak
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('change',['source_hold','head_hold','stale_digest','results','pause','epoch'])
-async def test_member_article_bootstrap_rejects_stale_held_private_or_quarantined_authority(client,maker,tmp_path,monkeypatch,change):
-    # Mutation: member consent bypasses current article/readiness/serving authority.
-    import json
+@pytest.mark.parametrize('change,allowed',[('source_hold',True),('pause',True),('results',False),('epoch',False)])
+async def test_a_member_can_share_any_recap_they_can_read(client,maker,tmp_path,monkeypatch,change,allowed):
+    # Mutation: refuse a link because of a source outage or paused writing, or
+    # share the plain results page, or serve during a restore.
     from app.main import app
     from app.db.session import get_db
-    from app.services.generation.models import ArtifactHead, ContentArtifact
-    from app.services.generation.recap_models import RecapEpisode, RecapPublication, RecapShareDecision
-    from app.services.generation.store import digest,dump
-    from sqlalchemy import select
+    from app.services.analyst_store import AnalystStore
+    from app.services.generation.recap_models import RecapEpisode, RecapPublication
     ident = await ready_article(maker,tmp_path,monkeypatch)
-    async with maker.begin() as db:
-        episode = await db.get(RecapEpisode,ident)
-        if change == 'source_hold':
-            episode.hold = 'source_unavailable'
-        elif change == 'head_hold':
-            (await db.get(ArtifactHead,'article-subject')).hold = 'article_withdrawn'
-        elif change in ('stale_digest','results'):
-            artifact = await db.get(ContentArtifact,'article')
-            value = json.loads(artifact.payload_json)
-            value['edition_type'] = 'results' if change == 'results' else 'roast'
-            value['markdown'] = 'Private or changed bytes'
-            artifact.payload_json = dump(value)
-            if change == 'results':
-                artifact.digest = episode.article_digest = digest(value)
-    if change == 'pause':
+    if change == 'source_hold':
+        async with maker.begin() as db:
+            (await db.get(RecapEpisode,ident)).hold = 'source_unavailable'
+    elif change == 'results':
+        path = AnalystStore(tmp_path).edition_path('synthetic',2026,4)
+        path.write_text(json.dumps({**json.loads(path.read_text()),'edition_type':'results'}))
+    elif change == 'pause':
         monkeypatch.setenv('TRADE_GRADER_GENERATION_EMERGENCY_PAUSE','true')
-    if change == 'epoch':
+    else:
         monkeypatch.setenv('TRADE_GRADER_RECAP_SERVING_EPOCH','changed')
     async def dependency():
         async with maker.begin() as db:
             yield db
     app.dependency_overrides[get_db] = dependency
     response = client.post('/api/league/synthetic/analyst/2026/4/share')
-    assert response.status_code in (404,503) and 'token' not in response.json()
     async with maker() as db:
-        assert await db.get(RecapPublication,ident) is None
-        assert (await db.scalars(select(RecapShareDecision).where(RecapShareDecision.scope.like('edition:%')))).all() == []
+        saved = await db.get(RecapPublication,ident)
+    if allowed:
+        assert response.status_code == 200 and response.json()['token'] and saved
+    else:
+        assert response.status_code in (404,503) and 'token' not in response.json() and saved is None
 
 
 @pytest.mark.asyncio
@@ -710,7 +661,7 @@ async def test_member_http_can_share_only_exact_published_legacy_roast_without_m
     assert public.status_code == 200 and public.json()['markdown'] == article['markdown']
     assert public.json()['media'] is None and 'private' not in public.text.lower()
     AnalystStore(get_cache_dir()).save_correction('test',{**article,'markdown':'Corrected roast'},'Correct facts')
-    assert client.get(url).json()['status'] == 'withdrawn'
+    assert client.get(url).json()['status'] == 'published'
 
 
 @pytest.mark.asyncio
@@ -743,33 +694,3 @@ async def test_manual_publication_audience_is_bound_to_preview(maker,tmp_path,mo
         with pytest.raises(Held,match='publication_preview_changed'):
             await p.record_approval(db,ident,0,None,audience=approval_audience,
                 reviewer=SimpleNamespace(id='admin',is_admin=True),reason='Review',preview_digest=preview['digest'])
-
-
-@pytest.mark.asyncio
-async def test_a_recap_withdrawn_for_a_late_collected_earlier_week_is_restored(maker,tmp_path,monkeypatch):
-    import json
-    from app.routes.analyst import analyst_archive
-    from app.services.analyst_store import AnalystStore
-    from app.services.generation.models import ContentArtifact
-    from app.services.generation.recap_models import RecapEpisode
-    from app.services.recap_video.corrections import invalidate_episode, restore_inventory_withdrawals
-    ident = await ready_article(maker,tmp_path,monkeypatch)
-    async with maker.begin() as db:
-        article = json.loads((await db.get(ContentArtifact,'article')).payload_json)
-    AnalystStore(tmp_path).save('synthetic',article)
-    async with maker.begin() as db:
-        episode = await db.get(RecapEpisode,ident)
-        await invalidate_episode(db,episode,'recap_dependency_inventory_changed')
-    async with maker.begin() as db:
-        assert (await analyst_archive('synthetic',db))['editions'] == []
-        assert await restore_inventory_withdrawals(db) == 1
-    async with maker.begin() as db:
-        assert len((await analyst_archive('synthetic',db))['editions']) == 1
-        assert (await db.get(RecapEpisode,ident)).hold == ''
-        assert await restore_inventory_withdrawals(db) == 0
-    # Any other reason is a real correction and is never undone here.
-    async with maker.begin() as db:
-        await invalidate_episode(db,await db.get(RecapEpisode,ident),'recap_facts_changed')
-    async with maker.begin() as db:
-        assert await restore_inventory_withdrawals(db) == 0
-        assert (await analyst_archive('synthetic',db))['editions'] == []

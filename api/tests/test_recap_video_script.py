@@ -24,7 +24,6 @@ def approved_payload(saved):
 
 
 async def seed(maker, tmp_path, monkeypatch):
-    from app.config import get_settings
     from app.services.generation.recap_budget import episode_identity
     from app.services.recap_video.readiness import competitive_digest
     from app.services.recap_video.collector import edition_from_snapshot
@@ -87,17 +86,17 @@ def test_missing_feature_disabled_and_fixed_stage_plan():
 
 
 @pytest.mark.asyncio
-async def test_low_video_cap_prevents_first_transport(maker, tmp_path, monkeypatch):
+async def test_a_video_that_does_not_fit_the_month_sends_nothing(maker, tmp_path, monkeypatch):
     # Mutation: treat recap_video as unrelated managed spend or reserve just draft.
     from app.services.generation.gateway import Gateway
-    from app.services.generation.recap_budget import RecapCaps, save_caps
+    from app.repositories.app_settings import set_monthly_budget
     from tests.test_generation_gateway import REQUEST, BODY, FakeTransport
     await seed(maker, tmp_path, monkeypatch)
     async with maker.begin() as db:
-        await save_caps(db, "series", RecapCaps(video_episode_microusd=1_000_000), 0, "owner", "Synthetic cap", False)
+        await set_monthly_budget(db, 1.0)
     request = {**REQUEST, "model": "claude-sonnet-4-6"}
     transport = FakeTransport(body=json.dumps({**BODY, "model": request["model"]}))
-    with pytest.raises(Held, match="recap_budget_video_episode"):
+    with pytest.raises(Held, match="monthly_limit_reached"):
         await Gateway(maker, transport, epoch="test-epoch").invoke("job", 1, 1, request)
     assert transport.sends == 0
 
@@ -188,8 +187,6 @@ async def test_observation_churn_allowed_competitive_change_held(maker, tmp_path
 async def test_video_reserved_as_full_plan(maker, tmp_path, monkeypatch):
     # Mutation: reserve only first draft, or bill later stages outside video category.
     from app.services.generation.gateway import Gateway
-    from app.services.generation.features import ValidatedOutput
-    from app.services.generation.artifacts import save_artifact
     from tests.test_generation_gateway import REQUEST, BODY, FakeTransport
     _, saved = await seed(maker, tmp_path, monkeypatch)
     request = {**REQUEST, "model": "claude-sonnet-4-6"}

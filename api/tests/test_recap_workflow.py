@@ -3,7 +3,7 @@ import pytest
 import json
 from sqlalchemy import select
 from app.services.generation.models import ArtifactHead, ContentArtifact, GenerationOperation, stamp
-from app.services.generation.recap_models import RecapStage, RecapProviderAttempt, RecapAsset
+from app.services.generation.recap_models import RecapStage, RecapProviderAttempt
 from app.services.generation.store import Held, OwnershipLost, digest, dump
 from app.services.recap_video import workflow as work
 
@@ -210,42 +210,23 @@ async def test_crash_after_raw_receipt_reconciles_without_resending(maker, tmp_p
 
 
 @pytest.mark.asyncio
-async def test_financial_settlement_never_authorizes_unknown_replacement(maker, tmp_path, monkeypatch):
-    # Mutation: known invoice amount erases independent provider outcome uncertainty.
-    episode_id, _ = await seed_media(maker, tmp_path, monkeypatch, "narrate")
-    from app.services.generation.recap_budget import reserve_plan, reconcile_allocation
-    from app.services.generation.recap_models import RecapBudgetAllocation
-    async with maker.begin() as db:
-        leased = await work.claim_stage(db, "narrator", {"narrate"}, stamp())
-        authority = await work.authorize_dispatch(db, **fence(leased), worker_id="narrator")
-        attempt = await db.get(RecapProviderAttempt, authority["attempt_id"])
-        attempt.state = "abandoned"
-        allocation = await db.scalar(select(RecapBudgetAllocation).where(RecapBudgetAllocation.attempt_id == attempt.id))
-        await reconcile_allocation(db, allocation.id, 17, {"invoice": "synthetic"}, "owner", "Synthetic invoice review")
-        assert attempt.cost_microusd == 17 and attempt.state == "abandoned"
-        with pytest.raises(Held, match="recap_provider_outcome_unknown"):
-            await reserve_plan(db, episode_id, "series", "replacement", [dict(key="new", category="video",
-                operation_id="new", max_microusd=20, rate_snapshot={"unit": "character"})], stamp())
-
-
-@pytest.mark.asyncio
-async def test_narration_respects_remaining_video_cap(maker, tmp_path, monkeypatch):
+async def test_narration_respects_the_monthly_limit(maker, tmp_path, monkeypatch):
     # Mutation: media reservation bypasses existing episode budget.
     episode_id, _ = await seed_media(maker, tmp_path, monkeypatch, "narrate")
-    from app.services.generation.recap_budget import RecapCaps, save_caps
+    from app.repositories.app_settings import set_monthly_budget
     async with maker.begin() as db:
-        await save_caps(db, "series", RecapCaps(video_episode_microusd=99), 0, "owner", "Synthetic cap", False)
+        await set_monthly_budget(db, 0.000099)
         leased = await work.claim_stage(db, "narrator", {"narrate"}, stamp())
-        with pytest.raises(Held, match="recap_budget_video_episode"):
+        with pytest.raises(Held, match="monthly_limit_reached"):
             await work.authorize_dispatch(db, **fence(leased), worker_id="narrator")
         assert await db.scalar(select(RecapProviderAttempt.id)) is None
 
 
 @pytest.mark.asyncio
-async def test_later_narration_chunk_rechecks_lowered_caps(maker, tmp_path, monkeypatch):
+async def test_later_narration_chunk_rechecks_a_lowered_limit(maker, tmp_path, monkeypatch):
     # Mutation: replay of a reserved plan bypasses subsequently lowered episode caps.
     episode_id, target = await seed_media(maker, tmp_path, monkeypatch, "narrate")
-    from app.services.generation.recap_budget import RecapCaps, save_caps
+    from app.repositories.app_settings import set_monthly_budget
     async with maker.begin() as db:
         first = await db.get(RecapStage, target)
         second = RecapStage(episode_id=episode_id, revision=1, kind="narrate", chunk=1, script_id=first.script_id,
@@ -257,10 +238,10 @@ async def test_later_narration_chunk_rechecks_lowered_caps(maker, tmp_path, monk
         authority = await work.authorize_dispatch(db, **fence(leased), worker_id="narrator")
         await work.record_receipt(db, authority["attempt_id"], {"status": 200, "request": digest(authority["request"])}, worker_id="narrator")
         await work.complete_stage(db, **fence(leased), result=result(leased))
-        await save_caps(db, "series", RecapCaps(video_episode_microusd=100), 0, "owner", "Synthetic lower cap", True)
+        await set_monthly_budget(db, 0.0001)
         next_lease = await work.claim_stage(db, "narrator", {"narrate"}, stamp())
         assert next_lease["stage_id"] == second.id
-        with pytest.raises(Held, match="recap_budget_video_episode"):
+        with pytest.raises(Held, match="monthly_limit_reached"):
             await work.authorize_dispatch(db, **fence(next_lease), worker_id="narrator")
 
 
@@ -295,7 +276,7 @@ async def test_reobservation_preserves_progress_but_changed_facts_fence_stage(ma
         snapshot["scores"]["4"][0]["points"] = "99.000"
         await observe_period(db, EpisodeKey("series", 2026, "4"), snapshot, 6400)
         assert (await db.get(RecapStage, target)).generation > leased["generation"]
-        assert episode.hold == "recap_facts_changed"
+        assert episode.hold == "facts_unstable"
         with pytest.raises(OwnershipLost):
             await work.complete_stage(db, **fence(leased), result=result(leased))
 
@@ -316,21 +297,6 @@ async def test_media_provider_failure_preserves_written_readiness(maker, tmp_pat
         job = await db.get(GenerationOperation, "job")
         assert await require_readiness(db, "series", json.loads(job.payload_json), league_id="synthetic")
         await require_provider_ready(db, "anthropic", "primary", stamp())
-
-
-@pytest.mark.asyncio
-async def test_api_prepares_reviewable_script_candidate_from_published_article(maker, tmp_path, monkeypatch):
-    # Mutation: omit API article-to-script projection; reject structured claims as missing prose facts.
-    from tests.test_recap_video_script import seed
-    from app.services.generation.candidate_status import classify_candidates
-    from app.services.generation.models import GenerationCandidate
-    episode_id, _ = await seed(maker, tmp_path, monkeypatch)
-    await work.advance_media(maker)
-    async with maker.begin() as db:
-        candidate = await db.scalar(select(GenerationCandidate).where(GenerationCandidate.feature == "recap_video"))
-        assert json.loads(candidate.payload_json)["episode_id"] == episode_id
-        status = await classify_candidates(db, [candidate], actor_id="owner")
-        assert status[candidate.key]["availability"] == "available"
 
 
 @pytest.mark.asyncio

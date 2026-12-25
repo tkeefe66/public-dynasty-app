@@ -9,47 +9,6 @@ from tests.test_recap_workflow import seed_media, fence, result
 
 
 @pytest.mark.asyncio
-async def test_episode_detail_loads_running_speech_checkpoint(maker,tmp_path,monkeypatch):
-    # Mutation: conditional ContentArtifact import shadows module binding on unfinished media.
-    from app.services.recap_video.admin_actions import episode_view
-    episode,_=await seed_media(maker,tmp_path,monkeypatch,'speech_check')
-    async with maker.begin() as db:
-        lease=await work.claim_stage(db,'speech-worker',{'speech_check'},stamp())
-        assert lease
-        view=await episode_view(db,episode)
-        assert view['stage']['kind']=='speech_check' and view['stage']['state']=='running'
-        assert isinstance(view['speech_entities'],list)
-
-
-@pytest.mark.asyncio
-async def test_episode_detail_retains_evidence_when_speech_review_preflight_expired(maker,tmp_path,monkeypatch):
-    # Mutation: read-only episode inspection aborts because mutation authority expired.
-    from app.services.recap_video.admin_actions import episode_view
-    from app.services.generation.store import Held
-    episode,_=await seed_media(maker,tmp_path,monkeypatch,'speech_check')
-    async def expired(db,artifact): raise Held('media_qualification_expired')
-    monkeypatch.setattr('app.services.recap_video.speech_reviews.context',expired)
-    async with maker.begin() as db:
-        await work.claim_stage(db,'speech-worker',{'speech_check'},stamp())
-        view=await episode_view(db,episode)
-        assert view['stage']['kind']=='speech_check'
-        assert view['speech_entities']==[] and view['speech_review_hold']=='media_qualification_expired'
-
-
-@pytest.mark.asyncio
-async def test_paid_received_audio_failure_exposes_exact_history_recovery(maker,tmp_path,monkeypatch):
-    # A settled charge is still recoverable when its audio upload failed.
-    from app.services.recap_video.admin_actions import episode_view
-    episode,_=await seed_media(maker,tmp_path,monkeypatch,'narrate')
-    async with maker.begin() as db:
-        lease=await work.claim_stage(db,'narrator',{'narrate'},stamp())
-        authority=await work.authorize_dispatch(db,**fence(lease),worker_id='narrator')
-        attempt=await db.get(RecapProviderAttempt,authority['attempt_id'])
-        attempt.state='received';attempt.error_code='response_invalid';attempt.cost_microusd=17
-        assert 'reconcile_request' in (await episode_view(db,episode))['actions']
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize('uncertain_second',[False,True])
 async def test_recovered_first_chunk_preserves_unused_second_chunk_authority(maker,tmp_path,monkeypatch,uncertain_second):
     # Mutation: all incomplete chunks require receipts, or recovered adoption skips an untouched paid predecessor.
@@ -86,13 +45,11 @@ async def test_recovered_first_chunk_preserves_unused_second_chunk_authority(mak
         allocation_ids=list((await db.scalars(select(RecapBudgetAllocation.id))).all())
         attempt_ids=list((await db.scalars(select(RecapProviderAttempt.id))).all())
         plan=await recovered_audio_plan(db,episode)
-        from app.services.recap_video.admin_actions import episode_view
         from app.services.generation.recap_models import RecapRecoveryRequest
         history=RecapRecoveryRequest(attempt_id=attempt.id,worker_id='narrator',actor_id='owner',
             identity_json=dump(identity),request_digest=attempt.request_digest,epoch=first.epoch,
             state='held',error='storage_failed',reason='Recover exact audio')
         db.add(history);await db.flush()
-        assert 'resume_recovered_audio' in (await episode_view(db,episode))['actions']
         from app.services.generation.recap_budget import _obligations
         assert next(row for row in await _obligations(db) if row['attempt_id']==attempt.id)['outcome_unknown']
         await adopt_recovered_audio(db,episode,plan,actor_id='owner',reason='Recover exact first chunk only')
@@ -103,9 +60,6 @@ async def test_recovered_first_chunk_preserves_unused_second_chunk_authority(mak
         assert await work.claim_stage(db,'speech-worker',{'speech_check'},stamp()) is None
         next_lease=await work.claim_stage(db,'narrator',{'narrate'},stamp())
         assert next_lease['stage_id']==second.id
-        view=await episode_view(db,episode)
-        assert 'resume_recovered_audio' not in view['actions']
-        assert view['recovery_requests'][0]['state']=='recovered'
         assert history.state=='held' and history.error=='storage_failed'
         asset.digest='b'*64
         assert next(row for row in await _obligations(db) if row['attempt_id']==attempt.id)['outcome_unknown']

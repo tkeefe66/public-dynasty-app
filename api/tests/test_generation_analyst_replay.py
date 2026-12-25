@@ -61,8 +61,10 @@ async def test_legacy_recap_receipts_replay_without_spending_or_weakening_digest
         with pytest.raises(Held, match="checkpoint_request_changed"):
             await generate(job, gateway)
     elif fixture.get("expected_error"):
-        with pytest.raises(ValueError, match=fixture["expected_error"]):
-            await generate(job, gateway)
+        # The reviewer still disputes one sentence. It is cut, the rest is kept.
+        result = await generate(job, gateway)
+        assert "42 routes" not in result.payload["markdown"]
+        assert result.payload["markdown"].strip()
     else:
         result = await generate(job, gateway)
         assert (

@@ -28,7 +28,6 @@ async def test_restore_reconciles_current_revocation_and_fences_recovery(maker, 
     from app.services.generation.recap_models import RecapShareDecision, RecapRecoveryRequest, RecapPublicationControl
     from app.services.generation.recovery import quarantine, reconcile_restore, financial_digest
     from app.services.generation.store import digest
-    from app.config import get_settings
     monkeypatch.setenv('TRADE_GRADER_RECAP_PUBLICATION_MODE','quarantine')
     monkeypatch.setenv('TRADE_GRADER_GENERATION_EMERGENCY_PAUSE','true')
     for key in ('RECAP_RESTORE_EPOCH','RECAP_SERVING_EPOCH','GENERATION_EXECUTION_EPOCH'):
@@ -54,7 +53,6 @@ async def test_missing_external_evidence_disables_old_tokens_and_future_permissi
     # Mutation: use backup's revocations as proof there were no newer revocations.
     from app.services.generation.recap_models import RecapShareDecision
     from app.services.generation.recovery import reconcile_restore
-    from app.config import get_settings
     for key,value in {'RECAP_PUBLICATION_MODE':'quarantine','GENERATION_EMERGENCY_PAUSE':'true',
             'RECAP_RESTORE_EPOCH':'new','RECAP_SERVING_EPOCH':'new','GENERATION_EXECUTION_EPOCH':'new'}.items():
         monkeypatch.setenv('TRADE_GRADER_'+key,value)
@@ -168,9 +166,8 @@ async def test_financial_reconciliation_includes_current_caps_and_provider_holds
 ])
 async def test_restore_requires_current_legacy_financial_gates(maker, monkeypatch, field, value):
     # Mutation: omit supported global provider gates from the financial authority.
-    from types import SimpleNamespace
     from app.services.generation.models import GenerationControl
-    from app.services.generation.administration import control_action
+    from app.services.generation.controls import set_writing
     from app.services.generation.recovery import (
         export_restore_authority, financial_digest, quarantine, reconcile_restore, reopen_restore)
     from app.services.generation.store import digest, Held, lock_control
@@ -178,6 +175,8 @@ async def test_restore_requires_current_legacy_financial_gates(maker, monkeypatc
             'RECAP_RESTORE_EPOCH': 'new', 'RECAP_SERVING_EPOCH': 'new', 'GENERATION_EXECUTION_EPOCH': 'new'}.items():
         monkeypatch.setenv('TRADE_GRADER_' + key, setting)
     async with maker.begin() as db:
+        from app.services.generation.models import GenerationPolicy
+        db.add(GenerationPolicy(scope='app', value_json='{"paused": false}'))
         control = await lock_control(db)
         control.epoch = 'old'
         old_value = getattr(control, field)
@@ -197,8 +196,7 @@ async def test_restore_requires_current_legacy_financial_gates(maker, monkeypatc
             await reopen_restore(db, expected_digest=digest(report), actor_id='owner')
         control = await db.get(GenerationControl, 'global')
         with pytest.raises(Held, match='restore_reconciliation_required'):
-            await control_action(db, SimpleNamespace(action='activate', expected_revision=control.revision,
-                workers_stopped=True, reason='Recovered evidence'), 'owner')
+            await set_writing(db, True, 'owner')
         assert control.hold == 'restore_quarantine'
         setattr(control, field, value)  # Recover the exact independently pinned current gate.
     async with maker.begin() as db:
@@ -209,13 +207,11 @@ async def test_restore_requires_current_legacy_financial_gates(maker, monkeypatc
         setattr(control, field, old_value)
         await db.flush()
         with pytest.raises(Held, match='restore_financial_evidence_changed'):
-            await control_action(db, SimpleNamespace(action='activate', expected_revision=control.revision,
-                workers_stopped=True, reason='Stale successful reconciliation'), 'owner')
+            await set_writing(db, True, 'owner')
         assert control.hold == 'restore_reconciled'
         setattr(control, field, value)
         await db.flush()
-        await control_action(db, SimpleNamespace(action='activate', expected_revision=control.revision,
-            workers_stopped=True, reason='Recovered evidence'), 'owner')
+        await set_writing(db, True, 'owner')
         assert control.hold == '' and getattr(control, field) == value
         # Rotated epoch/quarantine/revision must not invalidate recovered financial evidence.
         assert await financial_digest(db) == current['financial_digest']

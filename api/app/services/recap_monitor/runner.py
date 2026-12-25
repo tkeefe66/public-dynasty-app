@@ -1,4 +1,6 @@
-"""Railway API task; minute wake-ups consult persisted due time before source I/O."""
+"""Watches that every recap is published; it repairs and authorizes nothing.
+
+Railway API task; minute wake-ups consult persisted due time before source I/O."""
 import asyncio
 import json
 import logging
@@ -10,11 +12,10 @@ from datetime import datetime
 from sqlalchemy import select, update
 
 from app.services.generation.models import GenerationControl
-from app.services.generation.store import digest, dump
+from app.services.generation.store import digest
 from app.services.recap_monitor.collect import collect, owner
 from app.services.recap_monitor.mail import deliver, resend
 from app.services.recap_monitor.models import RecapMonitorAlert, RecapMonitorState
-from app.services.recap_monitor.recovery import recover
 from app.services.recap_monitor.state import MONITOR, claim, finish
 
 log = logging.getLogger(__name__)
@@ -49,21 +50,6 @@ class Config:
             raise ValueError('monitor_configuration_invalid: explicit owner, series, first edition and zoned start required') from exc
 
 
-async def recovery_step(config, maker, token, item, now):
-    async with maker.begin() as db:
-        row = await db.scalar(select(RecapMonitorState).where(RecapMonitorState.id == MONITOR).with_for_update())
-        if row.scope_digest != config.scope or row.lease_token != token or row.lease_until <= int(time.time()):
-            return {**item, 'status': 'pending'}
-        saved = json.loads(row.state_json)
-        observations = saved.setdefault('observations', {})
-        old = observations.get(item['key'], {})
-        item['recovery_attempts'] = max(item.get('recovery_attempts', 0), old.get('recovery_attempts', 0))
-        result = await recover(db, item, config.owner_id, now)
-        observations[item['key']] = {**old, **result}
-        row.state_json = dump(saved)
-        return result
-
-
 async def tick(config, maker, cache_dir, *, now=None, collect=collect, send=deliver):
     now = int(time.time()) if now is None else now
     async with maker.begin() as db:
@@ -83,9 +69,6 @@ async def tick(config, maker, cache_dir, *, now=None, collect=collect, send=deli
         try:
             async with asyncio.timeout(240):
                 items = await collect(config, maker, cache_dir, now, previous)
-                for index, item in enumerate(items):
-                    if item.get('recoverable') and item['status'] == 'pending':
-                        items[index] = await recovery_step(config, maker, token, item, now)
                 recipient = await owner(maker, config)
                 await finish(maker, config.scope, token, int(time.time()), items, digest(recipient.email.lower()))
                 log.info('Recap monitor cycle completed observations=%s', len(items))
@@ -96,7 +79,7 @@ async def tick(config, maker, cache_dir, *, now=None, collect=collect, send=deli
                 recipient = await owner(maker, config)
                 await finish(maker, config.scope, token, int(time.time()), [dict(
                     key='monitor-source', status='pending', progress=type(exc).__name__,
-                    reason='monitor_source_unavailable', action='Investigate monitor source access and Railway logs')],
+                    reason='monitor_source_unavailable', action='The check that every recap was published could not run. It tries again by itself.')],
                     digest(recipient.email.lower()))
             except Exception:
                 log.error('Recap monitor could not persist failure; inspect Railway API logs')

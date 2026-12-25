@@ -17,8 +17,7 @@ def install_recap_policy(monkeypatch):
         return result
 
     for name in ("recap_video.readiness", "generation.commands", "generation.planner",
-                 "generation.candidate_status", "generation.gateway", "generation.artifacts", "generation.publication",
-                 "generation.administration"):
+                 "generation.candidate_status", "generation.gateway", "generation.artifacts", "generation.publication"):
         module = import_module("app.services." + name)
         if hasattr(module, "resolve_policy"):
             monkeypatch.setattr(module, "resolve_policy", resolved)

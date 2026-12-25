@@ -189,24 +189,23 @@ async def publication_policy(db, series_id, media_id=None):
 
 
 async def article_share_bootstrap(db, identity, episode, target, gate):
+    """Members share what they can read, so a changed score never refuses a link."""
+    league_id = episode.league_id if episode else target['league_id']
+    season, week = (episode.season, episode.week) if episode else (target['season'], target['week'])
+    edition = AnalystShares(get_settings().cache_dir).edition(league_id, season, week)
+    if not edition:
+        raise Held('publication_missing')
+    public, artifact, facts = public_article(edition), None, ''
     if episode:
-        await require_episode_readiness(db, episode)
-        from app.services.recap_video.contracts import _published_article
-        article = await _published_article(db, episode)
-        artifact = await db.get(ContentArtifact, article['artifact_id'])
-        public = public_article(json.loads(artifact.payload_json))
         series_id, facts = episode.series_id, episode.facts_digest
-        league_id, season, week = episode.league_id, episode.season, episode.week
+        from app.services.recap_video.automatic_correction import published_article
+        found = await published_article(db, episode)
+        artifact = found[0] if found and found[1].get('revision') == public['revision'] else None
     else:
-        league_id, season, week = target['league_id'], target['season'], target['week']
-        edition = AnalystShares(get_settings().cache_dir).edition(league_id, season, week)
-        if not edition:
-            raise Held('publication_missing')
-        public, artifact, facts = public_article(edition), None, ''
         from app.services.generation.models import LeagueSeason
         league = await db.get(LeagueSeason, league_id)
         series_id = league.series_id if league else 'legacy:'+league_id
-    policy = await publication_policy(db, series_id)
+    policy = await resolve_policy(db, series_id)
     row = RecapPublication(episode_id=identity, series_id=series_id, league_id=league_id, season=season, week=week,
         article_id=artifact.id if artifact else '', article_revision=public['revision'],
         article_digest=artifact.digest if artifact else digest(public), article_json=dump(public), facts_digest=facts,
@@ -402,7 +401,7 @@ async def article_current(db, row):
         data = AnalystShares(get_settings().cache_dir).edition(row.league_id, row.season, row.week)
         return bool(data and digest(public_article(data)) == row.article_digest)
     episode = await db.get(RecapEpisode, row.episode_id, populate_existing=True)
-    if not episode or episode.facts_digest != row.facts_digest or episode.article_digest != row.article_digest:
+    if not episode or episode.article_digest != row.article_digest:
         return False
     from app.services.recap_video.contracts import _published_article
     try:
@@ -489,13 +488,19 @@ async def authorize_public_read(db, token: str, bundle_id: str | None, now: int)
     if not row or not row.enabled or row.share_revision != share.revision or row.epoch != get_settings().recap_serving_epoch:
         raise Held('public_unavailable')
     article = public_article(json.loads(row.article_json))
-    withdrawn = row.withdrawn or bool(row.hold) or not await article_current(db, row)
-    if withdrawn:
+    from app.services.recap_video.text_authority import automatic_withdrawal
+    if not await automatic_withdrawal(db, row):  # The owner took it down, or it is damaged.
         if bundle_id is not None:
             raise Held('public_unavailable')
         return dict(article={**article, 'markdown':'', 'sources':[], 'context_note':None,
             'correction_note':None, 'status':'withdrawn', 'media':None}, media={})
-    media = json.loads(row.media_json) if row.projected_revision == row.authority_revision else {}
+    # The link shows the recap as members read it now, a rewrite included. A
+    # video is only shown beside the exact text it was made from.
+    edition = AnalystShares(get_settings().cache_dir).edition(row.league_id, row.season, row.week)
+    if edition and edition['revision'] > article['revision']:
+        article = public_article(edition)
+    media = (json.loads(row.media_json) if row.media_id and row.projected_revision == row.authority_revision
+             and not row.withdrawn and await article_current(db, row) else {})
     proof = await db.get(RecapPublicationApproval, row.approval_id) if row.approval_id else None
     if proof and json.loads(proof.scope_json).get('audience') == 'members':
         media = {}  # Member authorization never widens an existing public article link.

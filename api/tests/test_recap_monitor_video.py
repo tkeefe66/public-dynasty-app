@@ -10,28 +10,6 @@ from tests.test_generation_gateway import seed_job
 
 
 @pytest.mark.asyncio
-async def test_video_publication_proof_disappears_when_member_authority_is_withdrawn(maker, tmp_path, monkeypatch):
-    # Mutation: trusting media_json alone would keep reporting completion after withdrawal.
-    from app.services.generation.recap_models import RecapPublication
-    from app.services.recap_monitor.evidence import video_evidence
-    from app.services.recap_video.legacy_recovery import recover_false_withdrawal
-    from tests.test_recap_legacy_recovery import recovery_fixture
-    ident, legacy = await recovery_fixture(maker, tmp_path, monkeypatch)
-    async with maker.begin() as db:
-        preview = await recover_false_withdrawal(db, ident, expected_revision=8,
-            artifact_id='article', actor_id='owner', reason='Review')
-        await recover_false_withdrawal(db, ident, expected_revision=8,
-            artifact_id='article', actor_id='owner', reason='Review', apply=True,
-            expected_digest=preview['digest'])
-        result = await video_evidence(db, 'synthetic', 2026, 4)
-        assert result['status'] == 'published' and result['media_id'] == 'saved-video'
-        row = await db.get(RecapPublication, legacy)
-        row.withdrawn = True
-        await db.flush()
-        assert (await video_evidence(db, 'synthetic', 2026, 4))['status'] != 'published'
-
-
-@pytest.mark.asyncio
 async def test_video_evidence_requires_authorized_media_and_tracks_missing_enabled_work(maker):
     # Mutation: a published article or enabled feature alone counts as completed video.
     from app.services.recap_monitor.evidence import video_evidence

@@ -36,11 +36,13 @@ async def test_blocked_first_page_cannot_starve_other_automatic_candidates(maker
         assert await db.scalar(select(GenerationOperation.id).where(GenerationOperation.subject=="subject-100"))
 
 
-def test_automatic_historical_summary_scope_requires_explicit_approval():
-    from app.services.generation.planner import automatic_reason
-    season = SimpleNamespace(season=2026, latest_week=2)
-    assert automatic_reason(season,"gm_rating_blurb",
-        {"season":2026,"week":2,"target":{"scope":"2023"}},stamp()) == "historical_approval_required"
+def test_a_summary_of_an_old_season_is_older_content():
+    # Mutation: let summaries of past seasons use the money kept for this month.
+    from app.services.generation.planner import is_new
+    series, season = SimpleNamespace(), SimpleNamespace(season=2026, latest_week=2)
+    row = {"season": 2026, "week": 2}
+    assert is_new(series, season, "gm_rating_blurb", {**row, "target": {"scope": "all"}}, stamp())
+    assert not is_new(series, season, "gm_rating_blurb", {**row, "target": {"scope": "2023"}}, stamp())
 
 
 @pytest.mark.asyncio
@@ -54,7 +56,7 @@ async def test_remove_and_readd_last_member_keeps_series_held(maker):
 
 
 @pytest.mark.asyncio
-async def test_feature_pause_after_paid_validation_prevents_publication(maker):
+async def test_switching_writing_off_after_paid_validation_keeps_the_answer_unpublished(maker):
     from app.services.generation.artifacts import save_artifact
     from app.services.generation.features import generate
     from app.services.generation.gateway import Gateway
@@ -67,34 +69,18 @@ async def test_feature_pause_after_paid_validation_prevents_publication(maker):
     transport=FakeTransport(body=json.dumps({**BODY,"content":[{"type":"text","text":json.dumps({"blurb":"Valid profile","highlights":{}})}]}))
     result=await generate(job,Gateway(maker,transport,epoch="test-epoch"))
     async with maker.begin() as db:
-        (await db.get(GenerationPolicy,"app")).value_json=dump({"paused":False,"features":{"gm_rating_blurb":{"paused":True}}})
+        (await db.get(GenerationPolicy,"app")).value_json=dump({"paused":True})
     async with maker.begin() as db:
-        with pytest.raises(Held,match="feature_paused"):
+        with pytest.raises(Held,match="app_paused"):
             await save_artifact(db,job.id,job.generation,result)
     assert transport.sends==1
-
-
-@pytest.mark.asyncio
-async def test_old_season_scheduler_job_cannot_purchase_after_renewal(maker):
-    from app.services.generation.gateway import Gateway
-    await seed_job(maker)
-    async with maker.begin() as db:
-        job=await db.get(GenerationOperation,"job")
-        job.actor_kind="scheduler"
-        job.payload_json=dump({"season":2026,"event_at":stamp()})
-        (await db.get(GenerationPolicy,"app")).value_json=dump({"paused":False,"features":{"trade_story":{"mode":"automatic"}}})
-        db.add(LeagueSeason(league_id="renewed",provider="sleeper",provider_key="renewed",series_id="series",season=2027))
-    transport=FakeTransport()
-    with pytest.raises(Held,match="historical_approval_required"):
-        await Gateway(maker,transport,epoch="test-epoch").invoke("job",1,1,REQUEST)
-    assert transport.sends==0
 
 
 @pytest.mark.asyncio
 async def test_transport_has_no_hidden_retry_and_429_cooldown_is_shared(maker, monkeypatch):
     import httpx
     from app.services.generation.gateway import Gateway
-    from app.services.generation.models import GenerationControl, ProviderAttempt
+    from app.services.generation.models import ProviderAttempt
     from app.services.generation.transport import AnthropicTransport
     await seed_job(maker)
     calls=[]
@@ -120,7 +106,6 @@ async def test_transport_has_no_hidden_retry_and_429_cooldown_is_shared(maker, m
 
 @pytest.mark.asyncio
 async def test_exhausted_but_complete_checkpoint_can_resume_publication_without_purchase(maker, tmp_path):
-    from app.services.generation.administration import job_action
     from app.services.generation.features import generate
     from app.services.generation.gateway import Gateway
     from app.services.generation.worker import Worker
@@ -134,9 +119,7 @@ async def test_exhausted_but_complete_checkpoint_can_resume_publication_without_
     await generate(job,Gateway(maker,transport,epoch="test-epoch"))
     async with maker.begin() as db:
         row=await db.get(GenerationOperation,"job")
-        row.state="held"
-        await job_action(db,"job",SimpleNamespace(expected_generation=row.generation,expected_state="held",
-            action="resume",reason="Resume saved validation after pause"),"owner")
+        row.state="queued"  # what self-repair does with a paused job
     await Worker(maker,tmp_path,transport=transport,epoch="test-epoch").tick()
     assert transport.sends==1
     async with maker() as db:
@@ -160,66 +143,22 @@ async def test_receipt_storage_failure_does_not_resend(maker, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_unknown_model_price_retains_receipt_and_stops_other_work(maker):
+async def test_an_answer_with_an_unknown_price_is_used_and_charged_at_its_ceiling(maker):
+    # Mutation: throw the answer away, record no charge, or stop every other job.
+    from app.services.generation.accounting import request_ceiling
     from app.services.generation.gateway import Gateway
-    from app.services.generation.models import GenerationControl, ProviderAttempt
+    from app.services.generation.models import ProviderAttempt
     await seed_job(maker)
     transport=FakeTransport(body=json.dumps({**BODY,"model":"unregistered-provider-model"}))
-    with pytest.raises(Held,match="pricing_unknown"):
-        await Gateway(maker,transport,epoch="test-epoch").invoke("job",1,1,REQUEST)
+    gateway=Gateway(maker,transport,epoch="test-epoch")
+    assert (await gateway.invoke("job",1,1,REQUEST))["content"] == BODY["content"]
     async with maker() as db:
         row=await db.scalar(select(ProviderAttempt))
-        assert row.receipt_json and row.cost_microusd is None
-        assert (await db.get(ProviderAccountControl, ("anthropic", "primary"))).hold=="accounting_attention"
-
-
-@pytest.mark.asyncio
-async def test_abandoned_unknown_receipt_settles_once_without_replacement(maker):
-    from app.services.generation.administration import resolve_attempt
-    from app.services.generation.gateway import Gateway
-    from app.services.generation.models import GenerationOutbox, ProviderAttempt
-    from app.services.generation.transport import Receipt
-    from sqlalchemy import func
-    await seed_job(maker)
-    gateway=Gateway(maker,FakeTransport(lost=True),epoch="test-epoch")
-    with pytest.raises(Held):
-        await gateway.invoke("job",1,1,REQUEST)
-    async with maker.begin() as db:
-        row=await db.scalar(select(ProviderAttempt))
-        ident=row.id
-        await resolve_attempt(db,ident,SimpleNamespace(expected_state="unknown",action="abandon_unknown",
-            workers_stopped=True,evidence="Original worker stopped; provider outcome unavailable",reason="Resolve uncertainty"),"owner")
-        assert row.cost_microusd is None and row.state=="abandoned"
-    receipt=Receipt(200,json.dumps(BODY),{"request-id":"late-receipt"})
-    await gateway.record_receipt(ident,receipt)
-    await gateway.record_receipt(ident,receipt)
-    async with maker() as db:
-        assert (await db.get(ProviderAttempt,ident)).cost_microusd==35
-        assert (await db.get(GenerationOperation,"job")).state=="cancelled"
-        assert await db.scalar(select(func.count()).select_from(GenerationOperation))==1
-        assert await db.scalar(select(func.count()).select_from(GenerationOutbox))==1
-
-
-@pytest.mark.asyncio
-async def test_shared_breaker_survives_new_worker_and_blocks_next_subject(maker):
-    from app.services.generation.commands import attention
-    from app.services.generation.gateway import Gateway
-    from app.services.generation.models import GenerationControl
-    await seed_job(maker)
-    for index in range(3):
-        async with maker.begin() as db:
-            job=await db.get(GenerationOperation,"job")
-            job.state="running"
-            await attention(db,"job",1,"validation_failed")
-    async with maker.begin() as db:
-        assert json.loads((await db.get(GenerationControl,"global")).breakers_json)["trade_story"]["open"]
-        job=await db.get(GenerationOperation,"job")
-        job.state="running"
-        job.subject="next-subject"
-    transport=FakeTransport()
-    with pytest.raises(Held,match="feature_breaker_open"):
-        await Gateway(maker,transport,epoch="test-epoch").invoke("job",1,1,REQUEST)
-    assert transport.sends==0
+        assert row.receipt_json and row.usage_state == "known"
+        assert row.cost_microusd == request_ceiling(REQUEST, json.loads(row.pricing_json))
+        assert (await db.get(ProviderAccountControl, ("anthropic", "primary"))).cooldown_until == 0
+    await gateway.invoke("job",1,2,REQUEST)
+    assert transport.sends==2
 
 
 @pytest.mark.asyncio

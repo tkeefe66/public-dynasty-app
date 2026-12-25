@@ -1,13 +1,19 @@
+"""The owner's admin page: on or off, what failed, try again. Nothing to approve."""
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
 from app.auth.deps import get_current_user, require_admin
 from app.db.session import get_db
-from app.services.generation.models import GenerationCandidate
-from app.services.generation.store import digest, dump
+from app.services.generation import self_repair
+from app.services.generation.commands import OWNER_RETRY
+from app.services.generation.models import (
+    ContentArtifact, GenerationControl, GenerationOperation, GenerationOutbox)
 
 from tests.test_generation_gateway import seed_job
+
+URL = "/api/admin/generation"
 
 
 @pytest.fixture
@@ -22,131 +28,91 @@ def admin_db(app, maker):
     app.dependency_overrides.pop(get_db, None)
 
 
-def test_non_owner_cannot_read_or_mutate_control(client, app, admin_db):
+@pytest.fixture(autouse=True)
+def execution_epoch(monkeypatch):
+    monkeypatch.setenv("TRADE_GRADER_GENERATION_EXECUTION_EPOCH", "test-epoch")
+    self_repair.STATUS.clear()
+    yield
+    self_repair.STATUS.clear()
+
+
+def change(maker, model, ident, **values):
+    async def run():
+        async with maker.begin() as db:
+            row = await db.get(model, ident)
+            for key, value in values.items():
+                setattr(row, key, value)
+    asyncio.run(run())
+
+
+def test_only_the_owner_can_read_or_change_writing(client, app, admin_db):
     app.dependency_overrides.pop(require_admin)
     app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id="member", is_admin=False)
-    assert client.get("/api/admin/generation").status_code == 403
-    assert client.put("/api/admin/generation/policy/app", json={
-        "expected_revision": 1, "value": {"paused": False}, "reason": "try"}).status_code == 403
-    # Mutation: expose guided replacement to members outside the owner-only router.
-    assert client.post("/api/admin/generation/jobs/job/replacement", json={
-        "expected_generation": 1, "expected_state": "needs_attention", "reason": "try"}).status_code == 403
+    assert client.get(URL).status_code == 403
+    assert client.post(URL + "/writing", json={"on": False}).status_code == 403
+    assert client.post(URL + "/try-again", json={"id": "job"}).status_code == 403
 
 
-def test_content_workspace_filter_runs_before_pagination(client, admin_db):
-    # Mutation: omit the feature predicate, or filter a paginated result in the UI.
+def test_one_switch_turns_writing_off_and_on(client, admin_db):
+    assert client.get(URL).json()["writing_on"] is True
+    assert client.post(URL + "/writing", json={"on": False}).json()["writing_on"] is False
+    assert client.get(URL).json()["writing_on"] is False
+    assert client.post(URL + "/writing", json={"on": True}).json()["writing_on"] is True
+
+
+def test_a_server_setting_that_keeps_writing_off_is_said_plainly(client, admin_db, monkeypatch):
+    # Mutation: show a switch that silently does nothing.
+    monkeypatch.setenv("TRADE_GRADER_GENERATION_EXECUTION_EPOCH", "")
+    from app.config import get_settings
+    get_settings.cache_clear() if hasattr(get_settings, "cache_clear") else None
+    assert client.get(URL).json()["server_paused"] is True
+    response = client.post(URL + "/writing", json={"on": True})
+    assert response.status_code == 409 and "TRADE_GRADER_GENERATION_EXECUTION_EPOCH" in response.json()["detail"]
+
+
+def test_a_restored_database_cannot_be_switched_on_under_the_old_epoch(client, admin_db):
+    # It may have forgotten work that was already paid for.
+    change(admin_db, GenerationControl, "global", hold="restore_quarantine")
+    assert client.post(URL + "/writing", json={"on": True}).status_code == 409
+    assert client.post(URL + "/writing", json={"on": False}).status_code == 200
+    async def held():
+        async with admin_db() as db:
+            return (await db.get(GenerationControl, "global")).hold
+    assert asyncio.run(held()) == "restore_quarantine"
+
+
+def test_what_failed_is_listed_in_words_and_try_again_starts_it_over(client, admin_db):
+    change(admin_db, GenerationOperation, "job", state="needs_attention", reason="execution_failed",
+        payload_json=json.dumps({"facts": {"sides": [{"owner_name": "Alice"}, {"owner_name": "Bob"}]}}))
+    assert client.get(URL).json()["failed"] == []  # still being retried, so nothing to do
+    self_repair.STATUS["failed"] = ["job"]
+    (row,) = client.get(URL).json()["failed"]
+    assert (row["id"], row["about"], row["feature"]) == ("job", "Alice and Bob", "trade_story")
+    assert "fact check" in row["cause"]
+    assert client.post(URL + "/try-again", json={"id": "job"}).json() == {"id": "job", "state": "queued"}
+    assert client.get(URL).json()["failed"] == []
+    async def saved():
+        async with admin_db() as db:
+            return await db.get(GenerationOperation, "job")
+    row = asyncio.run(saved())
+    assert (row.state, row.reason) == ("cancelled", OWNER_RETRY)
+    # A second click on an old page changes nothing.
+    assert client.post(URL + "/try-again", json={"id": "job"}).status_code == 409
+
+
+def test_try_again_republishes_saved_writing_without_a_new_request(client, admin_db):
     async def seed():
         async with admin_db.begin() as db:
-            for index, feature in enumerate(["trade_story", "gm_rating_blurb", "gm_rating_blurb"]):
-                payload = {"facts": {"test": True}}
-                db.add(GenerationCandidate(key=f"studio-{index}", series_id="series", league_id="synthetic",
-                    feature=feature, subject=f"studio-{index}", event="2026:week:02",
-                    payload_json=dump(payload), digest=digest(payload), observed_at=100 + index,
-                    hold="historical_approval_required"))
+            db.add(ContentArtifact(id="saved", series_id="series", league_id="synthetic", subject="s", feature="analyst",
+                payload_json='{"season":2026,"week":4}', digest="d", provenance="generated", facts_json="{}"))
+            db.add(GenerationOutbox(id="projection", key="artifact:saved", kind="artifact",
+                payload_json="{}", error="projection_failed"))
     asyncio.run(seed())
-    page = client.get("/api/admin/generation/records/candidates?feature=trade_story&limit=1").json()
-    assert [row["key"] for row in page["records"]] == ["studio-0"]
-    assert page["next_offset"] is None
-    assert client.get("/api/admin/generation/records/attempts?feature=trade_story").status_code == 422
+    assert client.post(URL + "/try-again", json={"id": "projection"}).json()["state"] == "publishing"
+    assert client.post(URL + "/try-again", json={"id": "projection"}).status_code == 409
 
 
-def test_policy_form_cannot_overwrite_a_newer_revision(client, admin_db):
-    body = {"expected_revision": 1, "value": {"paused": True}, "reason": "Pause while checking"}
-    first = client.put("/api/admin/generation/policy/app", json=body)
-    assert first.status_code == 200
-    assert first.json()["effective"]["policy"]["paused"] is True
-    assert client.put("/api/admin/generation/policy/app", json={**body, "value": {"paused": False}}).status_code == 409
-    current = client.get("/api/admin/generation/policy/app").json()
-    assert current["revision"] == 2
-    assert current["effective"]["policy"]["paused"] is True
-
-
-def candidate(maker):
-    async def seed():
-        async with maker.begin() as db:
-            payload = {"facts": {"test": True}, "week": 2}
-            db.add(GenerationCandidate(key="candidate", series_id="series", league_id="synthetic",
-                feature="gm_rating_blurb", subject="different-subject", event="2026:week:02",
-                payload_json=dump(payload), digest=digest(payload), hold="historical_approval_required"))
-    asyncio.run(seed())
-
-
-def test_campaign_preview_binds_exact_candidate_and_policy_versions(client, admin_db):
-    candidate(admin_db)
-    preview = client.post("/api/admin/generation/campaigns/preview",
-        json={"candidates": ["candidate"], "reason": "Review initial profile"}).json()
-    assert preview["max_calls"] == 2
-    client.put("/api/admin/generation/policy/app", json={
-        "expected_revision": 1, "value": {"paused": False, "refresh_interval_seconds": 900},
-        "reason": "Another owner changes policy"})
-    response = client.post("/api/admin/generation/campaigns/apply",
-        json={"preview_id": preview["id"], "digest": preview["digest"], "reason": "Approve"})
-    assert response.status_code == 409
-
-
-def test_campaign_apply_is_idempotent_and_requires_its_preview(client, admin_db):
-    candidate(admin_db)
-    preview = client.post("/api/admin/generation/campaigns/preview",
-        json={"candidates": ["candidate"], "reason": "Review initial profile"}).json()
-    body = {"preview_id": preview["id"], "digest": preview["digest"], "reason": "Approve exact set"}
-    first = client.post("/api/admin/generation/campaigns/apply", json=body)
-    second = client.post("/api/admin/generation/campaigns/apply", json=body)
-    assert first.status_code == second.status_code == 200
-    assert first.json() == second.json()
-    assert len(first.json()["jobs"]) == 1
-
-
-def test_failed_projection_retry_reuses_artifact_and_rejects_stale_state(client, admin_db):
-    from app.services.generation.models import GenerationOutbox
-    async def seed():
-        async with admin_db.begin() as db:
-            db.add(GenerationOutbox(id="projection", key="saved-artifact", kind="artifact",
-                payload_json=dump({"artifact_id": "saved"}), error="projection_failed"))
-    asyncio.run(seed())
-    body = {"expected_error": "projection_failed", "reason": "Storage repaired"}
-    response = client.post("/api/admin/generation/outbox/projection/retry", json=body)
-    assert response.status_code == 200
-    assert response.json()["error"] == ""
-    assert response.json()["payload_json"] == dump({"artifact_id": "saved"})
-    assert client.post("/api/admin/generation/outbox/projection/retry", json=body).status_code == 409
-
-
-def test_correction_proposal_requires_current_artifact_and_does_not_create_job(client, admin_db):
-    from app.services.generation.artifacts import import_artifact
-    async def seed():
-        async with admin_db.begin() as db:
-            return (await import_artifact(db, series_id="series", league_id="synthetic", feature="analyst",
-                subject="edition", payload={"season": 2026, "week": 2, "facts": {"week": 2},
-                    "markdown": "Original edition"}, target={}, facts={"week": 2})).id
-    artifact = asyncio.run(seed())
-    body = {"expected_artifact": artifact, "reason": "Correct the stated result"}
-    response = client.post(f"/api/admin/generation/artifacts/{artifact}/correction", json=body)
-    assert response.status_code == 200
-    assert response.json()["hold"] == "historical_approval_required"
-    assert len(client.get("/api/admin/generation/records/jobs").json()["records"]) == 1
-    assert client.post(f"/api/admin/generation/artifacts/{artifact}/correction",
-        json={**body, "expected_artifact": "stale"}).status_code == 409
-
-
-def test_registry_keeps_leagues_with_no_current_members(client, admin_db):
-    from sqlalchemy import delete
-    from app.db.models import LeagueMembership
-    async def remove():
-        async with admin_db.begin() as db:
-            await db.execute(delete(LeagueMembership))
-    asyncio.run(remove())
-    response = client.get("/api/admin/generation/leagues").json()
-    assert response["records"][0]["id"] == "series"
-    assert response["records"][0]["members"] == 0
-
-
-def test_first_control_action_accepts_uninitialized_read_revision(client, admin_db):
-    from sqlalchemy import delete
-    from app.services.generation.models import GenerationControl
-    async def empty():
-        async with admin_db.begin() as db:
-            await db.execute(delete(GenerationControl))
-    asyncio.run(empty())
-    revision=client.get("/api/admin/generation").json()["control"]["revision"]
-    assert client.post("/api/admin/generation/control",json={
-        "action":"pause","expected_revision":revision,"reason":"Keep new installation paused"}).status_code==200
+def test_the_removed_admin_routes_are_gone(client, admin_db):
+    for path in ("campaigns/preview", "campaigns/apply", "control", "jobs/job", "recap-budgets/series", "policy/app"):
+        assert client.post(f"{URL}/{path}", json={}).status_code in (404, 405), path
+    assert client.get("/api/admin/recap/episodes").status_code == 404

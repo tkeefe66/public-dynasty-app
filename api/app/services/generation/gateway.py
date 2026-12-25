@@ -5,7 +5,8 @@ import asyncio
 import json
 import logging
 
-from sqlalchemy import select
+import httpx
+from sqlalchemy import func, select
 
 from app.services.generation.accounting import price_usage, pricing, validate_request_shape
 from app.services.generation.recap_budget import admit_provider_allocation, settle_attempt
@@ -29,6 +30,8 @@ from app.services.generation.transport import Receipt
 from app.services.generation.provider_control import account_alias, active_attempts, require_provider_ready, record_failure
 
 log = logging.getLogger(__name__)
+# Key refused, access refused, too many requests.
+REFUSED = (401, 403, 429)
 
 
 class Gateway:
@@ -45,12 +48,11 @@ class Gateway:
         async with self.maker.begin() as db:
             control = await lock_control(db)
             job = await require_owner(db, operation_id, generation)
-            from app.services.generation.analyst_review_recovery import require_recovery
-            recovery = await require_recovery(db, job) if job.feature == "analyst" else None
-            if recovery and (stage != 3 or request_hash != recovery[0]["source"]["request_digest"]):
-                raise Held("lost_review_request_changed")
             previous = await db.scalar(select(ProviderAttempt).where(
                 ProviderAttempt.operation_id == job.id, ProviderAttempt.stage == stage))
+            if previous and previous.error_code == "provider_unavailable":
+                await self._set_aside(db, job, previous)
+                previous = None
             if previous:
                 if previous.request_digest != request_hash:
                     raise Held("checkpoint_request_changed")
@@ -69,21 +71,12 @@ class Gateway:
             if get_settings().generation_emergency_pause:
                 raise Held("emergency_pause")
             await require_actor(db, job)
-            from app.services.generation.analyst_saved_draft import (
-                is_repair,
-                require_execution,
-            )
-            if is_repair(job):
-                await require_execution(db, job)
-                expected_tool = "submit_recap_passage_edits" if stage == 1 else "submit_recap_review"
-                if stage > 2 or request.get("tool_choice") != {"type": "tool", "name": expected_tool}:
-                    raise Held("saved_repair_stage_changed")
             if job.feature == "recap_video":
                 from app.services.recap_video.workflow import require_script_preflight
                 await require_script_preflight(db, json.loads(job.payload_json))
                 from app.services.recap_video.contracts import require_script_inputs
                 await require_script_inputs(db, job.series_id, job.league_id, json.loads(job.payload_json))
-            if job.feature == "analyst":
+            if job.feature == "analyst" and not job.calls:
                 from app.services.recap_video.readiness import require_readiness
                 await require_readiness(db, job.series_id, json.loads(job.payload_json), league_id=job.league_id)
             season = await db.get(LeagueSeason, job.league_id)
@@ -91,7 +84,7 @@ class Gateway:
                 raise Held("capability_unknown")
             if not supports_feature(json.loads(season.capabilities_json), season.provider, job.feature):
                 raise Held("feature_unsupported")
-            if job.actor_kind == "scheduler":
+            if job.actor_kind == "scheduler" and job.feature == "recap_video":
                 from app.services.generation.planner import automatic_eligibility
                 reason = await automatic_eligibility(db, season, job.feature, json.loads(job.payload_json), stamp())
                 if reason:
@@ -104,16 +97,8 @@ class Gateway:
                 raise Held("feature_paused")
             if job.actor_kind == "scheduler" and feature["mode"] != "automatic":
                 raise Held("manual_only")
-            if json.loads(control.breakers_json).get(job.feature, {}).get("open"):
-                raise Held("feature_breaker_open")
             if stage != job.calls + 1 or job.calls >= min(job.max_calls, feature["max_calls"]):
                 raise Held("attempt_allowance_exhausted")
-            correction = json.loads(job.payload_json).get('automatic_recap_correction')
-            if correction:
-                from app.services.recap_video.automatic_correction import allowance
-                remaining = await allowance(db, job.subject, correction['root_operation_id'], current_job=job.id)
-                if remaining < (2 if stage % 2 else 1):
-                    raise Held('recap_correction_allowance_exhausted')
             allowed_model = saved["review_model"] if job.feature in ("analyst", "recap_video") and stage > 1 else saved["model"]
             current_model = feature["review_model"] if job.feature in ("analyst", "recap_video") and stage > 1 else feature["model"]
             if request.get("model") != allowed_model or allowed_model != current_model:
@@ -149,18 +134,25 @@ class Gateway:
         try:
             receipt = await self.transport.send(request)
         except (Exception, asyncio.CancelledError) as exc:
+            unsent = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
             try:
                 async with self.maker.begin() as db:
                     await lock_control(db)
                     row = await db.get(ProviderAttempt, attempt_id)
-                    row.state = "unknown"
-                    row.error_code = "provider_outcome_unknown"
-                    await settle_attempt(db, row, {"outcome": "unknown", "attempt_id": attempt_id})
+                    if unsent:
+                        # No connection was made, so nothing was asked or charged.
+                        row.state, row.error_code = "rejected", "provider_unavailable"
+                        row.usage_state, row.cost_microusd, row.settled_at = "not_billed", 0, stamp()
+                        await record_failure(db, row.provider, row.account_key, 503, stamp())
+                    else:
+                        row.state = "unknown"
+                        row.error_code = "provider_outcome_unknown"
+                    await settle_attempt(db, row, {"outcome": "not_sent" if unsent else "unknown", "attempt_id": attempt_id})
             except Exception:
                 log.exception("provider attempt remains unresolved after persistence failure attempt=%s", attempt_id)
             if isinstance(exc, asyncio.CancelledError):
                 raise
-            raise Held("provider_outcome_unknown") from None
+            raise Held("provider_unavailable" if unsent else "provider_outcome_unknown") from None
         try:
             await self.record_receipt(attempt_id, receipt)
         except Held:
@@ -175,6 +167,20 @@ class Gateway:
             if row.error_code:
                 raise Held(row.error_code)
             return self._parse_receipt(row.receipt_json)
+
+    @staticmethod
+    async def _set_aside(db, job, refused):
+        """Free the step of a refused request so the same request can be sent again.
+
+        The refusal cost nothing and stays on record under a negative step.
+        """
+        from app.services.generation.recap_budget import reopen_allocation
+        lowest = await db.scalar(select(func.min(ProviderAttempt.stage)).where(
+            ProviderAttempt.operation_id == job.id))
+        refused.stage = min(lowest, 0) - 1
+        job.calls -= 1
+        await reopen_allocation(db, refused.id)
+        await db.flush()
 
     @staticmethod
     def _parse_receipt(raw: str) -> dict:
@@ -206,15 +212,26 @@ class Gateway:
             try:
                 body = json.loads(receipt.body)
                 usage_state, usage, amount = price_usage(body, json.loads(row.pricing_json))
-                # A saved validation rejection proves no generation occurred.
-                # Never infer zero for transport failures, 5xx, or partial usage.
-                if (receipt.status == 400 and body.get("type") == "error"
-                        and isinstance(body.get("error"), dict)
-                        and body["error"].get("type") == "invalid_request_error"
-                        and "usage" not in body and "content" not in body):
+                # An error answer carries no content and no usage, and is not billed.
+                refused = body.get("type") == "error" and "usage" not in body and "content" not in body
+                if (refused and (receipt.status in REFUSED or receipt.status >= 500)
+                        or refused and receipt.status == 400 and isinstance(body.get("error"), dict)
+                        and body["error"].get("type") == "invalid_request_error"):
                     usage_state, usage, amount = "not_billed", {}, 0
             except (ValueError, TypeError, AttributeError):
                 usage_state, usage, amount = "unknown", {}, None
+            if amount is None and receipt.status < 400:
+                # The answer is here, only its price is not readable. Charge the
+                # most it could have cost and use it, instead of stopping.
+                from app.services.generation.accounting import request_ceiling
+                try:
+                    amount = request_ceiling(json.loads(row.request_json), json.loads(row.pricing_json))
+                except (Held, ValueError, TypeError, KeyError):
+                    from app.services.generation.recap_budget import UNKNOWN_CHARGE
+                    amount = UNKNOWN_CHARGE
+                log.warning("provider charge estimated attempt=%s cost_microusd=%s usage_state=%s usage=%s",
+                            attempt_id, amount, usage_state, sorted(usage))
+                usage_state = "known"
             if row.settled_at and reprice and amount is None:
                 # No new financial evidence: do not restart old cooldowns/holds
                 # or duplicate settlement events during operator recovery.
@@ -228,7 +245,10 @@ class Gateway:
             if receipt.status >= 400:
                 row.error_code = "provider_rejected" if receipt.status < 500 else "provider_outcome_unknown"
                 row.state = "rejected" if receipt.status < 500 else "unknown"
-                if receipt.status in (401, 403):
+                if usage_state == "not_billed" and receipt.status != 400:
+                    # Refused or overloaded: the same request is sent again later.
+                    row.state, row.error_code = "rejected", "provider_unavailable"
+                if receipt.status in (401, 403) or receipt.status >= 500:
                     await record_failure(db, row.provider, row.account_key, receipt.status, stamp())
                 if receipt.status == 429:
                     try:
@@ -236,9 +256,6 @@ class Gateway:
                     except ValueError:
                         delay = 60
                     await record_failure(db, row.provider, row.account_key, receipt.status, stamp(), delay=delay)
-            elif usage_state != "known":
-                row.error_code = "response_invalid" if usage_state == "unknown" else "pricing_unknown"
-                await record_failure(db, row.provider, row.account_key, receipt.status, stamp(), accounting_unknown=True)
             audit(db, "provider", "attempt_settled", attempt_id, "Saved receipt settled provider outcome",
                 before, {"state": row.state, "error_code": row.error_code,
                     "usage_state": row.usage_state, "cost_microusd": amount})
@@ -248,9 +265,6 @@ class Gateway:
                         "model": row.model, "usage": usage, "cost_microusd": amount})))
             await settle_attempt(db, row, {"attempt_id": attempt_id, "receipt_digest": digest(row.receipt_json),
                                            "usage_state": usage_state, "status": receipt.status})
-            from app.services.generation.provider_control import account_control
-            if (await account_control(db, row.provider, row.account_key)).hold == "reservation_exceeded":
-                row.error_code = "reservation_exceeded"
             log.info("provider receipt attempt=%s status=%s usage=%s", attempt_id, receipt.status, usage_state)
 
     async def reconcile_receipts(self):

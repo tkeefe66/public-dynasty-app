@@ -65,8 +65,8 @@ async def test_yahoo_completed_week_stages_facts_and_candidate_without_paid_call
     from app.services.generation.planner import collect_analyst
     client, entry, writer = yahoo_fixture(monkeypatch)
     async with maker.begin() as db:
-        # Legacy archive staging deliberately has no native period observations.
-        db.add(GenerationPolicy(scope="app", value_json=json.dumps({"recap_text_reconciliation": False})))
+        # No period was collected here, so nothing says the week has settled.
+        db.add(GenerationPolicy(scope="app", value_json="{}"))
         db.add(LeagueSeries(id="series", lifecycle="active", profile="redraft", hold="",
                             activated_at=1, activation_week=0))
         db.add(LeagueSeason(league_id=YAHOO_ID, provider="yahoo", provider_key=YAHOO_ID,
@@ -80,7 +80,7 @@ async def test_yahoo_completed_week_stages_facts_and_candidate_without_paid_call
         await collect_analyst(db, YAHOO_ID, "series", tmp_path)
         candidates = (await db.scalars(select(GenerationCandidate))).all()
         assert len(candidates) == 1
-        assert candidates[0].feature == "analyst" and candidates[0].hold == ""
+        assert candidates[0].feature == "analyst" and candidates[0].hold == "recap_readiness_missing"
         assert json.loads(candidates[0].payload_json)["facts"] == saved[0]["facts"]
         assert await db.scalar(select(func.count()).select_from(ProviderAttempt)) == 0
     assert AnalystStore(tmp_path).published_editions(YAHOO_ID) == []

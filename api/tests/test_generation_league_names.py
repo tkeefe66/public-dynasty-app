@@ -10,6 +10,7 @@ from sqlalchemy import func, select
 from app.auth.deps import require_admin
 from app.db.models import LeagueMembership, User
 from app.db.session import get_db
+from app.services.generation import self_repair
 from app.services.generation.models import (
     GenerationCandidate, GenerationOperation, LeagueSeason, LeagueSeries,
 )
@@ -19,7 +20,8 @@ LEAGUE = "470.l.123456"
 
 
 @pytest.fixture
-def named_import_db(app, maker):
+def named_import_db(app, maker, monkeypatch):
+    monkeypatch.setattr(self_repair, "STATUS", {})
     async def seed():
         async with maker.begin() as db:
             db.add(User(id="member", google_sub="member", email="member@test.local"))
@@ -50,15 +52,15 @@ def named_import_db(app, maker):
     app.dependency_overrides.pop(get_db, None)
 
 
+def failed_name(client):
+    self_repair.STATUS["failed"] = ["failed-import"]  # the last sweep gave up on it
+    rows = client.get("/api/admin/generation").json()["failed"]
+    assert [row["id"] for row in rows] == ["failed-import"] and rows[0]["league_id"] == LEAGUE
+    return rows[0]["league_name"]
+
+
 def test_failed_import_uses_captured_name_without_creating_registry(client, named_import_db):
-    jobs = client.get("/api/admin/generation/records/jobs?state=needs_attention").json()["records"]
-    assert jobs[0]["league_name"] == "Example Yahoo League"
-    assert jobs[0]["league_id"] == LEAGUE
-    assert jobs[0]["series_id"] == ""
-    detail = client.get("/api/admin/generation/jobs/failed-import").json()
-    assert detail["job"]["league_name"] == "Example Yahoo League"
-    candidates = client.get("/api/admin/generation/records/candidates").json()["records"]
-    assert candidates[0]["league_name"] == "Example Yahoo League"
+    assert failed_name(client) == "Example Yahoo League"
 
     async def remains_unregistered():
         async with named_import_db() as db:
@@ -79,8 +81,7 @@ def test_registered_name_takes_precedence_over_old_membership_name(client, named
             ))
 
     asyncio.run(register())
-    detail = client.get("/api/admin/generation/jobs/failed-import").json()
-    assert detail["job"]["league_name"] == "Current Registry Name"
+    assert failed_name(client) == "Current Registry Name"
 
 
 def test_missing_name_keeps_original_league_id_for_ui_fallback(client, named_import_db):
@@ -89,6 +90,4 @@ def test_missing_name_keeps_original_league_id_for_ui_fallback(client, named_imp
             (await db.get(LeagueMembership, "membership")).league_name = "   "
 
     asyncio.run(clear_name())
-    detail = client.get("/api/admin/generation/jobs/failed-import").json()["job"]
-    assert detail["league_name"] is None
-    assert detail["league_id"] == LEAGUE
+    assert failed_name(client) is None

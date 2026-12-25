@@ -28,6 +28,19 @@ def generation_owner_allowlist(request, monkeypatch):
         monkeypatch.setenv("TRADE_GRADER_ADMIN_EMAILS", "owner@test.local,admin@test.local")
 
 
+#: Weekly videos ship switched off. The code is kept, so its own tests switch it
+#: on; everything about written recaps runs as production does, with it off.
+WRITTEN_RECAP_TESTS = ("test_recap_readiness", "test_recap_collector", "test_recap_automatic_corrections",
+                       "test_recap_monitor_runner", "test_recap_monitor_evidence")
+
+
+@pytest.fixture(autouse=True)
+def videos_for_video_tests(request, monkeypatch):
+    name = request.node.path.name
+    if name.startswith(("test_recap", "test_media", "test_video", "test_generation_provider_control")) and not name.startswith(WRITTEN_RECAP_TESTS):
+        monkeypatch.setenv("TRADE_GRADER_VIDEOS_ENABLED", "true")
+
+
 @pytest.fixture(autouse=True)
 def isolate_player_context_network(monkeypatch):
     """Source tests inject public payloads; no API test reaches real news feeds."""

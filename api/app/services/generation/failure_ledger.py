@@ -4,23 +4,18 @@ Logs said "execution_failed" for nearly every stop, so nobody (person or
 program) could tell a one-off outage from a bug that fails every time. Each
 distinct failure now has one row: what failed, how often, how many repairs were
 tried and how many of those ended in finished work. Self-repair reads it back:
-a failure that repairs never fix goes straight to the owner as a bug instead of
-being retried, and one that repairs reliably fix is retried sooner.
+one that repairs reliably fix is retried sooner.
 
-It only ever changes when and whether a retry happens. It cannot raise a
-request allowance or a spending limit.
+It only ever changes when a retry happens. It cannot raise a spending limit.
 """
 import logging
 import re
 
-from app.services.generation.commands import FREE_REFRESH_KINDS
 from app.services.generation.models import GenerationFailure, stamp
 from app.services.generation.store import digest
 
 log = logging.getLogger(__name__)
 
-# A failure is judged hopeless only after this many repairs, none of which worked.
-HOPELESS_AFTER = 5
 # One judged reliable (most repairs worked) is retried after this short wait.
 RELIABLE_AFTER = 3
 RELIABLE_DELAY = 60
@@ -76,12 +71,6 @@ async def for_job(db, job) -> GenerationFailure:
         db.add(row)
     job.failure_fingerprint = ident
     return row
-
-
-def hopeless(row: GenerationFailure, job) -> bool:
-    """Paid work only: free imports cost nothing to keep trying."""
-    return (job.kind not in FREE_REFRESH_KINDS
-            and row.repairs_tried >= HOPELESS_AFTER and row.repairs_worked == 0)
 
 
 def reliable(row: GenerationFailure) -> bool:

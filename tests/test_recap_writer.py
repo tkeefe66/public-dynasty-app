@@ -56,7 +56,7 @@ def test_saved_reception_scoring_overrules_paid_review(writer_factory, label, re
     if valid:
         assert writer.write(ArchivedPacket(packet)) == text
     else:
-        with pytest.raises(ValueError, match='scoring.*refusing publication'):
+        with pytest.raises(ValueError, match='too little left'):
             writer.write(ArchivedPacket(packet))
     assert len(requests) == 2
 
@@ -78,7 +78,7 @@ def test_canonical_week_packet_cannot_prove_historical_scoring_records(writer_fa
     if valid:
         assert writer.write(ArchivedPacket(packet)) == claim
     else:
-        with pytest.raises(ValueError, match='historical scoring.*refusing publication'):
+        with pytest.raises(ValueError, match='too little left'):
             writer.write(ArchivedPacket(packet))
     assert len(requests) == 2
 
@@ -93,8 +93,8 @@ def test_a_claim_only_the_app_catches_is_corrected_not_fatal(writer_factory, ver
         _message([_text('A half-PPR week.')]), _message([_verdict()], stop_reason='tool_use'),
         _message([_passage_edits([{'passage_id': 'p1', 'after': 'A full-PPR week.'}])], stop_reason='tool_use'),
         _message([_verdict()], stop_reason='tool_use')], grounding_version=version)
-    if version:  # A saved request keeps the behaviour it was sent under.
-        with pytest.raises(ValueError, match='scoring.*refusing publication'):
+    if version:  # A saved request buys no new correction; its one sentence is all it has.
+        with pytest.raises(ValueError, match='too little left'):
             writer.write(ArchivedPacket(packet))
         assert len(requests) == 2
         return
@@ -147,7 +147,7 @@ def _passage_edits(edits):
 
 
 @pytest.mark.parametrize("final_approved", [True, False])
-def test_second_wording_repair_is_automatic_but_never_publishes_rejected_text(writer_factory, final_approved):
+def test_second_wording_repair_is_automatic_and_a_wholly_rejected_text_is_not_published(writer_factory, final_approved):
     # Mutation: stop after one repair, or publish the second repair without approval.
     def rejected(quote):
         return _message([_verdict({"approved": False, "checks": [{
@@ -163,7 +163,7 @@ def test_second_wording_repair_is_automatic_but_never_publishes_rejected_text(wr
     if final_approved:
         assert writer.write(_facts()) == "Team A scored 158 points."
     else:
-        with pytest.raises(ValueError, match="2 corrections.*refusing publication"):
+        with pytest.raises(ValueError, match="too little left"):
             writer.write(_facts())
     assert len(requests) == 6
     assert requests[4]["messages"][0] == requests[0]["messages"][0]
@@ -206,7 +206,7 @@ def test_grounded_swap_evidence_keeps_each_owner_and_player_pair_together(writer
     if approved:
         assert writer.write(ArchivedPacket(packet)) == corrected
     else:
-        with pytest.raises(ValueError, match="after one correction"):
+        with pytest.raises(ValueError, match="too little left"):
             writer.write(ArchivedPacket(packet))
     review_index = json.loads(requests[1]["messages"][0]["content"])["claim_evidence"]
     assert [(row["source_id"], row["owner"], row["benched_player"]["player"],
@@ -299,7 +299,7 @@ def test_usage_evidence_preserves_units_in_draft_repair_and_both_reviews(writer_
     if approved:
         assert writer.write(ArchivedPacket(packet)) == corrected
     else:
-        with pytest.raises(ValueError, match="after one correction"):
+        with pytest.raises(ValueError, match="too little left"):
             writer.write(ArchivedPacket(packet))
     assert len(requests) == 4
     draft_index = json.loads(requests[0]["messages"][0]["content"][0]["text"].split("CLAIM EVIDENCE INDEX:\n```json\n")[1].split("\n```")[0])
@@ -334,8 +334,8 @@ def test_saved_writer_receipts_remain_byte_exact_after_repair_entrypoint_added(w
         legacy_repair=contract == "legacy", grounded_review=contract == "grounded_v1")
     facts = ArchivedPacket(fixture["payload"]["edition"]["facts"])
     if fixture.get("expected_error"):
-        with pytest.raises(ValueError, match=fixture["expected_error"]):
-            writer.write(facts)
+        # The same requests; the sentence still rejected at the end is deleted.
+        assert writer.write(facts) == "Jacobs was injured during the game."
     else:
         assert writer.write(facts) == fixture["expected"]
     assert [{key: value for key, value in request.items() if key != "_timeout"} for request in requests] == fixture["requests"]
@@ -745,8 +745,8 @@ def test_editorial_packet_keeps_relevant_context_without_all_rostered_players(wr
 
 
 @pytest.mark.parametrize("missing", ["recap", "preview"])
-def test_approved_but_incomplete_article_is_not_a_full_roast(writer_factory, missing):
-    # Mutation: accept a factually approved article that leaves out an entire matchup.
+def test_a_matchup_still_missing_after_correction_is_stated_by_the_app(writer_factory, missing):
+    # Mutation: publish without the matchup, or throw the recap away over it.
     from sleeper_dynasty.models.recap import MatchupPreview, MatchupRecap
     facts = _facts()
     facts.matchups = [MatchupRecap("Alice", "Bob", 25, 15, 10, False, False)]
@@ -756,9 +756,11 @@ def test_approved_but_incomplete_article_is_not_a_full_roast(writer_factory, mis
         text += "\n\n### Alice 25 — Bob 15\n\nA crushing loss."
     if missing != "preview":
         text += "\n\n### Cam vs. Dee\n\nCam is projected ahead."
-    writer, _ = writer_factory([_message([_text(text)]), _message([_edits(text, text)], stop_reason="tool_use")])
-    with pytest.raises(ValueError, match="missing.*matchup"):
-        writer.write(facts, outlook=outlook)
+    writer, requests = writer_factory([_message([_text(text)]), _message([_edits(text, text)], stop_reason="tool_use"),
+        _message([_verdict()], stop_reason="tool_use")])
+    added = "### Alice vs. Bob\n\nAlice beat Bob 25 to 15." if missing == "recap" else "### Cam vs. Dee\n\nCam plays Dee."
+    assert writer.write(facts, outlook=outlook) == text + "\n\n" + added
+    assert added in json.loads(requests[-1]["messages"][0]["content"])["draft"]
 
 
 def test_matchup_coverage_uses_rendered_names_and_distinct_preview_headings(writer_factory):
@@ -772,9 +774,9 @@ def test_matchup_coverage_uses_rendered_names_and_distinct_preview_headings(writ
     writer, _ = writer_factory([_message([_text(recap + preview)]), _message([_verdict()], stop_reason="tool_use")])
     assert "Team trade value" in writer.write(facts, outlook=outlook)
     unchanged = recap.replace("KTC", "trade value")
-    incomplete, _ = writer_factory([_message([_text(recap)]), _message([_edits(unchanged, unchanged)], stop_reason="tool_use")])
-    with pytest.raises(ValueError, match="missing preview matchup"):
-        incomplete.write(facts, outlook=outlook)
+    incomplete, _ = writer_factory([_message([_text(recap)]), _message([_edits(unchanged, unchanged)], stop_reason="tool_use"),
+        _message([_verdict()], stop_reason="tool_use")])
+    assert incomplete.write(facts, outlook=outlook).endswith("### Team trade value vs. Bob\n\nTeam trade value plays Bob.")
 
 
 def test_coverage_accepts_typography_and_decorative_emoji_changes():
@@ -813,8 +815,9 @@ def test_missing_sections_share_single_repair_and_require_factual_review(writer_
     if approved:
         assert writer.write(facts, outlook=outlook) == fixed
     else:
-        with pytest.raises(ValueError, match="after one correction"):
-            writer.write(facts, outlook=outlook)
+        # The disputed sentence goes; the app states that result itself.
+        final = writer.write(facts, outlook=outlook)
+        assert "Alice won" not in final and "Alice beat Bob 25 to 15." in final and "Cam is projected ahead." in final
     assert len(requests) == 3
 
 
@@ -856,8 +859,8 @@ def test_editorial_guard_repairs_approved_error_within_existing_allowance(writer
         _message([_verdict()], stop_reason='tool_use'),
     ], max_calls=max_calls)
     if max_calls == 2:
-        with pytest.raises(ValueError, match='refusing publication'):
-            writer.write(ArchivedPacket(packet))
+        # No correction left: the wrong year is deleted, the rest is kept.
+        assert writer.write(ArchivedPacket(packet)) == 'On purpose.'
         assert len(requests) == 2
     else:
         assert writer.write(ArchivedPacket(packet)) == 'In 2026. On purpose.'
@@ -872,8 +875,7 @@ def test_legacy_v4_does_not_buy_new_editorial_repair_calls(writer_factory):
         _message([_text('In 2025. On purpose.')]),
         _message([_verdict()], stop_reason='tool_use'),
     ], grounding_version='recap-owner-evidence-v4')
-    with pytest.raises(ValueError, match='editorial claim'):
-        writer.write(_facts())
+    assert writer.write(_facts()) == 'On purpose.'
     assert len(requests) == 2
     assert 'editorial_scope' not in json.dumps(requests)
     assert requests[0]['system'][1]['text'].startswith('recap-owner-evidence-v4\n')
@@ -961,8 +963,7 @@ def test_followup_review_error_stops_instead_of_buying_second_repair(writer_fact
         _message([_edits(" Team B won.", "")], stop_reason="tool_use"),
         _message([_verdict()], stop_reason="tool_use"),
     ])
-    with pytest.raises(ValueError, match="after one correction"):
-        writer.write(_facts())
+    assert writer.write(_facts()) == "Team A scored 158 points."
     assert len(requests) == 4
 
 
@@ -1171,7 +1172,7 @@ def test_second_rejection_stops_after_one_correction(writer_factory):
             rejection,
         ]
     )
-    with pytest.raises(ValueError, match="after one correction"):
+    with pytest.raises(ValueError, match="too little left"):
         writer.write(_facts())
     assert len(requests) == 4
 
@@ -1203,3 +1204,27 @@ def test_failed_correction_never_returns_the_first_draft(writer_factory, stage):
     with pytest.raises(anthropic.APITimeoutError):
         writer.write(_facts())
     assert len(requests) == len(responses)
+
+
+def test_a_sentence_still_disputed_after_the_last_correction_is_deleted_and_the_rest_published(writer_factory):
+    # Mutation: throw the recap away, publish the disputed sentence, or delete its neighbours.
+    rejected = _message([_verdict({"approved": False, "checks": [
+        {"status": "needs_correction", "quote": "second-highest score... of the week", "evidence": "It ranked 4th"},
+        {"status": "needs_correction", "quote": "He claims three starters cleared twenty", "evidence": "Two did"}]})],
+        stop_reason="tool_use")
+    text = ("# Week 9\n\nTeam A won by 9.1 points. That was the **second-highest** score of the week. Nobody clapped.\n\n"
+            "- Three starters cleared twenty.\n- The bench stayed quiet.\n\nSee you next week.")
+    writer, requests = writer_factory([_message([_text(text)]), rejected], max_calls=2)
+    assert writer.write(_facts()) == ("# Week 9\n\nTeam A won by 9.1 points. Nobody clapped.\n\n"
+        "- The bench stayed quiet.\n\nSee you next week.")
+    assert len(requests) == 2
+
+
+def test_the_apps_own_check_deletes_only_the_failing_sentence(writer_factory):
+    from sleeper_dynasty.llm.recap_packet import ArchivedPacket
+    packet = _facts().to_dict()
+    packet['source_snapshot'] = {'scoring_settings': {'rec': '1'}}
+    writer, _ = writer_factory([
+        _message([_text('Team A won. In half-PPR that is a lot. Team B did not.\n\nGood night.')]),
+        _message([_verdict()], stop_reason='tool_use')], max_calls=2)
+    assert writer.write(ArchivedPacket(packet)) == 'Team A won. Team B did not.\n\nGood night.'

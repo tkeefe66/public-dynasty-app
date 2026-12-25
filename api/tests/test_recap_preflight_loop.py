@@ -10,8 +10,7 @@ import pytest
 from sqlalchemy import func, select
 
 from app.services.generation.commands import REWRITE
-from app.services.generation.models import (ContentArtifact, GenerationCandidate, GenerationControl,
-    GenerationOperation, GenerationPolicy)
+from app.services.generation.models import (ContentArtifact, GenerationCandidate, GenerationOperation, GenerationPolicy)
 from app.services.generation.recap_models import RecapAttention, RecapEpisode, RecapStage
 from app.services.generation.store import digest, dump
 from app.services.recap_video import qualification as q, workflow as w
@@ -142,16 +141,6 @@ async def test_a_stopped_script_prepares_no_check(maker, tmp_path, monkeypatch, 
 
 
 @pytest.mark.asyncio
-async def test_an_open_safety_stop_prepares_no_check(maker, tmp_path, monkeypatch):
-    # Mutation: spend worker launches while no script may be written.
-    ident, clock = await ready_episode(maker, tmp_path, monkeypatch)
-    async with maker.begin() as db:
-        (await db.get(GenerationControl, "global")).breakers_json = dump({"recap_video": {"failures": 3, "open": True}})
-    await w.advance_media(maker)
-    assert await preflights(maker) == []
-
-
-@pytest.mark.asyncio
 async def test_a_script_closed_for_rewriting_is_offered_again(maker, tmp_path, monkeypatch):
     # Mutation: leave the episode in "scripting", where nothing ever offers it
     # (weeks 9 to 12 and 14: five closures, no rewrite).
@@ -194,13 +183,14 @@ async def change_schedule_label(maker, ident, *, points=None):
         if points:
             week = source["scores"]["4"]
             week[0]["points"] = points
+            source["pairings"][0]["winner"] = 2
         episode.article_digest, episode.source_digest = article.digest, digest(source)
         old.snapshot_json, old.snapshot_digest = dump(source), digest(source)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("points", [None, "1.01"])
-async def test_only_a_change_the_article_used_blocks_its_video(maker, tmp_path, monkeypatch, points):
+async def test_only_a_changed_winner_blocks_the_video_of_an_article(maker, tmp_path, monkeypatch, points):
     # Mutation: compare only the two digests (week 13 blocked for two weeks), or
     # accept an article whose scores really changed.
     from app.services.recap_video.contracts import _published_article
@@ -249,7 +239,7 @@ async def test_an_article_from_other_facts_is_refused_without_writing_every_pass
     async def review(db, episode):
         return await db.get(ContentArtifact, "article"), {}, None
 
-    async def changed(db, episode):
+    async def changed(db, episode, **kwargs):
         from app.services.generation.recap_models import RecapObservation
         return json.loads((await db.get(RecapObservation, episode.latest_observation_id)).snapshot_json)
 

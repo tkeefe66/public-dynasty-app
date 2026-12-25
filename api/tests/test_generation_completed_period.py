@@ -1,7 +1,7 @@
 import httpx
 import pytest
 from app.services.chain_cache import ChainCache
-from app.services.generation.planner import automatic_reason
+from app.services.generation.planner import is_new
 from app.services.generation.registry import register_entry
 from app.services.grader import GraderService
 
@@ -37,4 +37,4 @@ async def test_completed_generation_week_survives_playoff_transition(maker, tmp_
         season = await register_entry(db, entry, verified=True)
         assert season.latest_week == completed_week
         for feature in ("analyst", "gm_rating_blurb", "franchise_blurb"):
-            assert automatic_reason(season, feature, {"season": 2024, "week": completed_week}, 0) == ""
+            assert is_new(None, season, feature, {"season": 2024, "week": completed_week}, 0)

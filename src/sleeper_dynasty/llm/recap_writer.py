@@ -1,7 +1,8 @@
 """RecapWriter: turn a facts packet into roast-comedy prose via Claude.
 
 The user turn carries league lore and verified facts. A separate reviewer can
-request bounded corrections; only an independently approved draft can be published.
+request bounded corrections. A claim still disputed after the last correction is
+deleted, and the rest of the recap is published.
 """
 
 from __future__ import annotations
@@ -444,6 +445,37 @@ def require_matchup_coverage(text: str, facts, outlook) -> None:
         raise ValueError("; ".join(missing) + "; refusing publication")
 
 
+def _drop_empty_sections(text: str) -> str:
+    """Remove a heading whose whole section was deleted."""
+    lines = text.split("\n")
+    level = [len(m[0]) if (m := re.match(r"#{1,6}(?=\s)", line)) else 0 for line in lines]
+    for i in range(len(lines) - 1, -1, -1):
+        following = next((j for j in range(i + 1, len(lines)) if lines[j].strip()), None)
+        if level[i] and (following is None or 0 < level[following] <= level[i]):
+            del lines[i], level[i]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+def add_missing_results(text: str, facts, outlook=None) -> str:
+    """Give every matchup without a section one plain section from the facts."""
+    missing = matchup_coverage_findings(text, facts, outlook)
+    packets = [("recap", facts.to_dict(), "winner", "loser")]
+    if outlook is not None:
+        packets.append(("preview", outlook.to_dict(), "home", "away"))
+    for kind, packet, left, right in packets:
+        for m in packet["matchups"]:
+            if f"Analyst missing {kind} matchup: {m[left]} / {m[right]}" not in missing:
+                continue
+            if kind == "preview":
+                line = f"{m[left]} plays {m[right]}."
+            elif m.get("tied"):
+                line = f"{m[left]} and {m[right]} tied at {m['winner_points']}."
+            else:
+                line = f"{m[left]} beat {m[right]} {m['winner_points']} to {m['loser_points']}."
+            text = f"{text.rstrip()}\n\n### {m[left]} vs. {m[right]}\n\n{line}"
+    return sanitize_prose(text) if missing else text
+
+
 def require_scoring_claims(text: str, facts, outlook=None) -> None:
     """Named reception formats must agree with the immutable provider settings."""
     from sleeper_dynasty.llm.recap_starter_claims import require_starter_claims
@@ -753,8 +785,8 @@ class RecapWriter:
     ) -> str:
         """Draft and review, then correct within the job's reserved call allowance.
 
-        Every correction receives fresh review. Provider failures, malformed
-        verdicts and exhausted corrections stop without returning rejected text.
+        Every correction receives fresh review. Provider failures and malformed
+        verdicts stop; a sentence still disputed after the last review is deleted.
         Model review is a safeguard, not proof of factual accuracy.
         """
         system, messages = self.build_request(facts, lore, outlook)
@@ -772,11 +804,16 @@ class RecapWriter:
                 )
             missing = matchup_coverage_findings(text, facts, outlook)
             if missing and attempt == self._max_repairs:
-                raise ValueError("; ".join(missing) + "; refusing publication")
+                # No request is left to ask for it, so the app states the result.
+                text, missing = add_missing_results(text, facts, outlook), []
             violations = missing or self._review(text, facts, outlook, lore)
             if not violations:
-                require_scoring_claims(text, facts, outlook)
-                return text
+                violations = scoring_findings(text, facts, outlook)
+                if not violations:
+                    return text
+                if attempt < self._max_repairs and self._grounding_version not in _V7_UP:
+                    # Older saved jobs replay without a correction for this.
+                    return self._without_disputed(text, violations, facts, outlook)
             if attempt < self._max_repairs:
                 logger.info(
                     "Correcting Analyst week %s using factual feedback", facts.week
@@ -788,8 +825,17 @@ class RecapWriter:
                 if self._legacy_repair:
                     messages = [*original_messages, {"role": "assistant", "content": text},
                                 {"role": "user", "content": LEGACY_REPAIR_INSTRUCTIONS + json.dumps(violations)}]
-        require_scoring_claims(text, facts, outlook)  # Name the exact claim when it is one of ours.
-        raise ValueError(
-            f"Analyst factual review did not approve after {'one correction' if self._max_repairs == 1 else str(self._max_repairs) + ' corrections'}; "
-            "refusing publication"
-        )
+        return self._without_disputed(text, violations, facts, outlook)
+
+    @staticmethod
+    def _without_disputed(text, violations, facts, outlook) -> str:
+        """Corrections are used up: publish without what is still disputed."""
+        from sleeper_dynasty.llm.recap_disputed import drop_disputed
+
+        def passes(prose):
+            return not scoring_findings(prose, facts, outlook)
+
+        kept, removed, unplaced = drop_disputed(text, violations, passes)
+        logger.warning("Analyst week %s published without disputed sentences removed=%s unplaced=%s",
+                       facts.week, removed, unplaced)
+        return add_missing_results(_drop_empty_sections(kept), facts, outlook)

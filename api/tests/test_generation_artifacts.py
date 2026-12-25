@@ -32,7 +32,7 @@ async def test_legacy_prose_survives_cache_schema_and_fact_changes(maker):
 
 
 @pytest.mark.asyncio
-async def test_existing_artifact_conflict_is_visible_and_never_overwritten(maker):
+async def test_a_differing_file_never_overwrites_or_holds_the_saved_text(maker):
     await seed_job(maker)
     async with maker.begin() as db:
         first = await import_artifact(db, series_id="series", league_id="synthetic", feature="trade_story",
@@ -42,7 +42,7 @@ async def test_existing_artifact_conflict_is_visible_and_never_overwritten(maker
         assert first.id == second.id
         assert json.loads(first.payload_json)["body"] == "first"
         from app.services.generation.models import ArtifactHead
-        assert (await db.get(ArtifactHead, "same")).hold == "legacy_artifact_conflict"
+        assert (await db.get(ArtifactHead, "same")).hold == ""
 
 
 @pytest.mark.asyncio
@@ -54,7 +54,7 @@ async def test_activation_watermark_and_summary_coalescing(maker):
         series.activation_week = 4
         old = await observe(db, series_id="series", league_id="synthetic", feature="analyst",
             subject="edition-old", event="week:3", payload={"week": 3, "event_at": 200})
-        assert old.hold == "historical_approval_required"
+        assert old.hold == "past_season"
         for week in (5, 6):
             newest = await observe(db, series_id="series", league_id="synthetic", feature="gm_rating_blurb",
                 subject="owner-summary", event=f"week:{week}", payload={"week": week, "event_at": 200})
@@ -62,14 +62,3 @@ async def test_activation_watermark_and_summary_coalescing(maker):
         assert newest.hold == ""
         assert await db.scalar(select(func.count()).select_from(GenerationCandidate).where(
             GenerationCandidate.subject == "owner-summary")) == 1
-
-
-@pytest.mark.asyncio
-async def test_failed_subject_remains_held_after_new_facts(maker):
-    await seed_job(maker)
-    async with maker.begin() as db:
-        job = await db.get(GenerationOperation, "job")
-        job.state = "needs_attention"
-        row = await observe(db, series_id="series", league_id="synthetic", feature="trade_story",
-            subject="story", event="created", payload={"event_at": 200, "facts": {"version": 2}})
-        assert row.hold == "subject_needs_attention"

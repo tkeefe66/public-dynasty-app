@@ -19,22 +19,19 @@ def message(item, recipient, sender):
     # Only allowlisted operational summaries; never include raw errors/receipts.
     fields = ('league_name', 'season', 'week', 'reason', 'action', 'job_id',
               'last_progress_at', 'settled_microusd', 'unknown_cost_count',
-              'calls_used', 'max_calls', 'remaining_calls', 'recovery_attempts')
+              'calls_used', 'max_calls')
     reason = str(item.get('reason', 'Review required')).replace('_', ' ')
     cause = item.get('job_reason')
     if cause == 'results_not_ready' or item.get('reason') == 'results_not_ready':
         week = item.get('readiness_week') or item.get('week', '?')
         reason = f"Week {week} results are incomplete. Provider scores or lineups are not ready; AI writing has not started."
-    elif item.get('reason') == 'recap_dependency_changed':
-        reason = 'This recap is blocked because earlier-week evidence was marked as changed. Data refreshes may succeed while writing remains blocked.'
     elif cause:
         reason += '. Job cause: ' + str(cause).replace('_', ' ')
     action = str(item.get('action', 'Review the recap monitor in the admin dashboard.'))
     labels = {'league_name': 'League', 'season': 'Season', 'week': 'Week',
               'job_id': 'Job ID', 'last_progress_at': 'Last progress',
               'settled_microusd': 'Settled spending', 'unknown_cost_count': 'Unpriced requests',
-              'calls_used': 'Calls used', 'max_calls': 'Call limit',
-              'remaining_calls': 'Calls remaining', 'recovery_attempts': 'Recovery attempts'}
+              'calls_used': 'Calls used', 'max_calls': 'Call limit'}
     details = [(labels[key], f"${item[key] / 1_000_000:.2f}" if key == 'settled_microusd'
                 else datetime.fromtimestamp(item[key], ZoneInfo('America/Denver')).strftime('%b %d, %I:%M %p %Z')
                 if key == 'last_progress_at' and item[key]
@@ -43,8 +40,7 @@ def message(item, recipient, sender):
              '', 'WHAT TO DO', action]
     if details:
         lines.extend(['', 'DETAILS', *(f'{label}: {value}' for label, value in details)])
-    lines.extend(['', 'Open recap admin: https://dynasty.tomkeefe.ai/admin', '',
-                  'No new AI calls or spending are authorized by this email.'])
+    lines.extend(['', 'Open admin: https://dynasty.tomkeefe.ai/admin'])
     rows = ''.join(f'<tr><th scope="row" style="padding:6px 16px 6px 0;text-align:left;'
                    f'font-weight:normal;color:#59616d;vertical-align:top">{escape(label)}</th>'
                    f'<td style="padding:6px 0;overflow-wrap:anywhere">{escape(value)}</td></tr>'
@@ -61,9 +57,9 @@ def message(item, recipient, sender):
 {'<h2 style="font-size:16px;margin:0 0 8px">Details</h2><table style="font-size:14px;line-height:1.5;border-collapse:collapse;margin:0 0 24px">' + rows + '</table>' if rows else ''}
 <p style="margin:0 0 28px"><a href="https://dynasty.tomkeefe.ai/admin" style="display:inline-block;
 background:#163a32;color:#ffffff;padding:14px 20px;border-radius:6px;font-size:16px;
-font-weight:bold;text-decoration:none">Open recap admin</a></p>
+font-weight:bold;text-decoration:none">Open admin</a></p>
 <p style="border-top:1px solid #e1e4e8;padding-top:20px;margin:0;color:#59616d;font-size:13px;line-height:1.6">
-No new AI calls or spending are authorized by this email.<br>Public Dynasty · Recap monitor</p>
+Public Dynasty · Recap monitor</p>
 </main></body></html>'''
     return {'from': sender, 'to': [recipient],
             'subject': 'Public Dynasty recap monitor needs help', 'text': '\n'.join(lines), 'html': html}

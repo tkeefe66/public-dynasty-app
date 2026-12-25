@@ -80,6 +80,7 @@ async def resolve_policy(db, series_id: str = "", *, profile: str = "") -> dict:
     if "app" not in rows:
         layers.insert(0, ("app", {"paused": True}))
     result = effective(layers)
+    _simplify(result, next((value for scope, value in layers if scope == "app"), {}))
     result["revisions"] = {scope: rows[scope].revision if scope in rows else 0 for scope in scopes}
     control = await db.get(GenerationControl, "global")
     result["control_revision"] = control.revision if control else 0
@@ -93,6 +94,26 @@ async def resolve_policy(db, series_id: str = "", *, profile: str = "") -> dict:
             result["blocked_by"].append(series.hold)
     result["blocked_by"] = list(dict.fromkeys(result["blocked_by"]))
     return result
+
+
+def _simplify(result, app):
+    """One switch for all writing (owner decision 2026-12-25).
+
+    Every kind of writing is automatic in every league. Saved per-league,
+    per-type and per-feature modes and pauses are kept in the database and no
+    longer decide anything; only the app-wide switch does. The monthly limit
+    is what bounds the cost. Videos follow their own deployment setting.
+    """
+    from app.config import get_settings
+    policy = result["policy"]
+    policy["paused"] = bool(app.get("paused", True))
+    policy["recap_text_reconciliation"] = True
+    result["blocked_by"] = ["app_paused"] if policy["paused"] else []
+    for key, feature in policy["features"].items():
+        if key != "recap_video":
+            feature.update(mode="automatic", paused=False)
+        elif not get_settings().videos_enabled:
+            feature.update(mode="disabled", paused=True)
 
 
 async def save_policy(db, scope: str, value: dict, expected_revision: int,

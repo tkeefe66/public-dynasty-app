@@ -7,9 +7,7 @@ from sqlalchemy import func, select
 
 from app.services.generation.artifacts import import_artifact, overlay, subject_key
 from app.services.generation.models import (
-    ArtifactHead,
     GenerationCandidate,
-    GenerationOperation,
     LeagueSeason,
     LeagueSeries,
     stamp,
@@ -19,21 +17,19 @@ from app.services.generation.registry import register_entry
 from app.services.generation.store import digest, dump, lock_control
 
 
-# Older content is written without asking, inside the monthly limit. Stories
-# and blurbs are cheap and stop once half the limit is committed. The Weekly
-# Analyst costs far more per week, and its owner asked for the whole season
-# with no approvals, so it may use three quarters. The rest of the limit is
-# kept for the content this month's new games and trades need.
+# Older content is written too, inside the monthly limit. Stories and blurbs
+# stop once half the limit is committed, the Weekly Analyst at three quarters.
+# The rest is kept for this month's new games and trades.
 HISTORY_AUTO = ("trade_story", "gm_rating_blurb", "franchise_blurb", "analyst")
 _KEEP_FREE = {"analyst": 4}  # the limit divided by this is never spent on history
 _history_memo: dict = {}
 
 
 async def history_auto(db, feature, now=None) -> bool:
-    """True while old content of this kind may be written without approval.
+    """True while older content of this kind may be written.
 
-    It needs a monthly limit to be set, and it stops once the share of that
-    limit kept for new content is all that is left.
+    It stops once the share of the monthly limit kept for new content is all
+    that is left. With no limit set nothing would bound it, so it waits.
     """
     if feature not in HISTORY_AUTO:
         return False
@@ -45,20 +41,6 @@ async def history_auto(db, feature, now=None) -> bool:
                              left=app["balance"]["remaining_microusd"])
     cap, left = _history_memo["cap"], _history_memo["left"]
     return bool(cap) and left is not None and left * _KEEP_FREE.get(feature, 2) > cap
-
-
-async def history_allowed(db, series_id, feature, payload, now=None) -> bool:
-    """history_auto, narrowed for the Weekly Analyst to the season being played.
-
-    Stories and blurbs cover a league's whole past. A recap of a season that
-    ended is a different purchase nobody asked for.
-    """
-    if feature == "analyst":
-        current = await db.scalar(select(func.max(LeagueSeason.season)).where(
-            LeagueSeason.series_id == series_id))
-        if not current or payload.get("season") != current:
-            return False
-    return await history_auto(db, feature, now)
 
 
 async def observe(db, *, series_id, league_id, feature, subject, event, payload):
@@ -79,63 +61,52 @@ async def observe(db, *, series_id, league_id, feature, subject, event, payload)
     if row.digest and row.digest != snapshot_digest:
         row.revision += 1
     row.event, row.payload_json, row.digest = event, dump(payload), snapshot_digest
-    row.hold = ""
-    event_at = int(payload.get("event_at") or 0)
-    week = int(payload.get("week") or 0)
-    video_season = False
-    if feature == "recap_video":
-        # A league the owner named for videos gets one for every week of the
-        # season being played; the video spending limits are what bound it.
-        from app.services.recap_video.video_scope import whole_season
-        video_season = await whole_season(db, series_id, payload)
-    if not series.activated_at:
-        row.hold = "historical_approval_required"
-    elif ((event_at <= series.activated_at
-            or (feature != "trade_story" and week <= series.activation_week))
-            and not video_season
-            and not await history_allowed(db, series_id, feature, payload)):
-        row.hold = "historical_approval_required"
-    if feature == "recap_video" and not row.hold and not video_season:
-        # Anywhere else a video for an earlier week still waits for the owner.
-        current = await db.get(LeagueSeason, league_id)
-        if current and week < current.latest_week:
-            row.hold = "historical_approval_required"
-    head = await db.get(ArtifactHead, subject)
-    if head and head.hold:
-        row.hold = head.hold
-    pending = await db.scalar(select(GenerationOperation).where(
-        GenerationOperation.subject == subject,
-        GenerationOperation.state.in_(("needs_attention", "held"))).limit(1))
-    if pending:
-        row.hold = "subject_needs_attention"
-    if not row.hold or row.hold in ("historical_approval_required", "missed_event_approval_required"):
-        from app.services.generation.candidate_status import (
-            replacement_requires_approval,
-        )
-        # A replacement once sent for review stays manual, except where the
-        # owner has dropped approvals for this kind of content altogether.
-        if (await replacement_requires_approval(db, subject, event)
-                and not video_season
-                and not await history_allowed(db, series_id, feature, payload)):
-            row.hold = "manual_approval_required"
+    season = await db.get(LeagueSeason, league_id)
+    row.hold = await waiting_reason(db, series, season, feature, payload)
     if not row.hold:
         row.eligible_at = stamp()
     await db.flush()
     return row
 
 
-def automatic_reason(season, feature, payload, now):
+def is_new(series, season, feature, payload, now) -> bool:
+    """This week's recap, a trade from the last seven days, a current blurb.
+
+    Anything else is older content, which is written too, but only from the
+    share of the monthly limit that new content does not need.
+    """
     scope = payload.get("target", {}).get("scope")
     if scope and scope not in ("all", str(season.season)):
-        return "historical_approval_required"
-    if payload.get("phase") not in (None, "regular"):
-        return "historical_approval_required"
+        return False
+    if payload.get("phase") not in (None, "regular") or payload.get("season") not in (None, season.season):
+        return False
     if feature == "trade_story":
-        if int(payload.get("event_at") or 0) < now - 7 * 86400:
-            return "historical_approval_required"
-    elif not season.latest_week or payload.get("week") != season.latest_week:
-        return "missed_event_approval_required"
-    return ""
+        return int(payload.get("event_at") or 0) >= now - 7 * 86400
+    return bool(season.latest_week) and payload.get("week") == season.latest_week
+
+
+async def waiting_reason(db, series, season, feature, payload, now=None) -> str:
+    """Why this content is not written yet, or "" when nothing holds it.
+
+    There are no approvals. Three things make content wait: its league is not
+    set up, its season is over (recaps and videos only), or the share of the
+    monthly limit kept for new content is all that is left.
+    """
+    now = stamp() if now is None else now
+    if not series.activated_at or not season:
+        return "league_not_ready"
+    current = await db.scalar(select(func.max(LeagueSeason.season)).where(
+        LeagueSeason.series_id == series.id))
+    if feature in ("analyst", "recap_video") and payload.get("season") != current:
+        return "past_season"
+    if feature == "recap_video":
+        from app.services.recap_video.video_scope import whole_season
+        if await whole_season(db, series.id, payload) or int(payload.get("week") or 0) >= season.latest_week:
+            return ""
+        return "past_week"
+    if season.season == current and is_new(series, season, feature, payload, now):
+        return ""
+    return "" if await history_auto(db, feature, now) else "monthly_limit_reserved"
 
 
 async def automatic_eligibility(db, season, feature, payload, now):
@@ -160,24 +131,7 @@ async def automatic_eligibility(db, season, feature, payload, now):
             # Exact admitted identity remains usable at rollover. Permission,
             # feature and actor checks remain at admission/dispatch/publication.
             return ""
-    series = await db.get(LeagueSeries, season.series_id)
-    if not series.activated_at:
-        # The league was never switched on for writing; nothing is automatic.
-        return "historical_approval_required"
-    current_year = await db.scalar(select(func.max(LeagueSeason.season)).where(
-        LeagueSeason.series_id == season.series_id))
-    if season.season != current_year or (payload.get("season") and payload["season"] != current_year):
-        reason = "historical_approval_required"
-    elif (int(payload.get("event_at") or 0) <= series.activated_at
-            or (feature != "trade_story" and int(payload.get("week") or 0) <= series.activation_week)):
-        reason = "historical_approval_required"
-    else:
-        reason = automatic_reason(season, feature, payload, now)
-    waived = ("historical_approval_required",
-              *(("missed_event_approval_required",) if feature == "analyst" else ()))
-    if reason in waived and await history_allowed(db, season.series_id, feature, payload, now):
-        return ""
-    return reason
+    return await waiting_reason(db, await db.get(LeagueSeries, season.series_id), season, feature, payload, now)
 
 
 def _origin(raw, tx, fallback):
@@ -263,7 +217,7 @@ async def collect_analyst(db, league_id, series_id, cache_dir):
             from app.services.recap_video.collector import edition_from_snapshot, source_facts
             episode = await db.scalar(select(RecapEpisode).where(RecapEpisode.series_id == series_id,
                 RecapEpisode.season == edition["season"], RecapEpisode.week == edition["week"]))
-            if episode and (episode.lifecycle == "ready" or episode.hold == "manual_approval_required"):
+            if episode and (episode.admitted_at or episode.lifecycle == "ready"):
                 observation = await db.get(RecapObservation, episode.latest_observation_id)
                 snapshot = json.loads(observation.snapshot_json)
                 if source_ready(episode, snapshot):
@@ -281,7 +235,5 @@ async def collect_analyst(db, league_id, series_id, cache_dir):
             from app.services.generation.store import Held
             try:
                 await require_readiness(db, series_id, json.loads(row.payload_json), league_id=league_id)
-                if row.hold == "historical_approval_required":
-                    row.hold = ""
             except Held as exc:
                 row.hold = exc.code
