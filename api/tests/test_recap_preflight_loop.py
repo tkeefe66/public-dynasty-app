@@ -236,3 +236,31 @@ async def test_an_article_delivered_before_its_episode_is_attached_once_reviewed
         bound = (await db.get(RecapEpisode, ident)).article_digest
         assert bool(bound) is reviewed
         assert await db.scalar(select(func.count()).select_from(RecapStage)) == int(reviewed)
+
+
+@pytest.mark.asyncio
+async def test_an_article_from_other_facts_is_refused_without_writing_every_pass(maker, tmp_path, monkeypatch, caplog):
+    # Mutation: attach first and check the facts second; the attachment is
+    # rolled back and announced again on every pass, forever.
+    from app.services.recap_video import text_authority
+    ident, clock = await ready_episode(maker, tmp_path, monkeypatch)
+    await change_schedule_label(maker, ident, points="1.01")
+
+    async def review(db, episode):
+        return await db.get(ContentArtifact, "article"), {}, None
+
+    async def changed(db, episode):
+        from app.services.generation.recap_models import RecapObservation
+        return json.loads((await db.get(RecapObservation, episode.latest_observation_id)).snapshot_json)
+
+    monkeypatch.setattr(text_authority, "reviewed_article", review)
+    monkeypatch.setattr(text_authority, "current_source", changed)
+    async with maker.begin() as db:
+        (await db.get(RecapEpisode, ident)).article_digest = ""
+    with caplog.at_level("INFO"):
+        for _ in range(3):
+            await w.advance_media(maker)
+    assert "recap_article_bound" not in caplog.text
+    assert caplog.text.count("state=needs_attention reason=recap_article_facts_changed") == 1
+    async with maker() as db:
+        assert (await db.get(RecapEpisode, ident)).article_digest == ""

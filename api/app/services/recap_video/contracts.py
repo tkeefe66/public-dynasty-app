@@ -118,7 +118,9 @@ async def bind_delivered_article(db, episode):
     delivered first was never recorded, and nothing looked again, so a video for
     that week waited forever on an article readers already had. Only an article
     whose review receipts and delivery still verify is attached, and only where
-    none was recorded; its facts are checked separately in _published_article.
+    none was recorded. One written from other facts is refused before anything
+    is recorded: this runs every few seconds, and attaching it only to roll it
+    back wrote the same log line 561 times in the first 20 minutes live.
     """
     from app.services.generation.store import Held, audit
     from app.services.recap_video.text_authority import reviewed_article
@@ -128,6 +130,8 @@ async def bind_delivered_article(db, episode):
         artifact, _, _ = await reviewed_article(db, episode)
     except Held:
         return False
+    if not await _article_facts_current(db, episode, artifact):
+        raise Held("recap_article_facts_changed")
     episode.article_digest = artifact.digest
     audit(db, "api-projector", "recap_article_bound", episode.episode_id,
         "Reviewed article was delivered before this episode was recorded",
