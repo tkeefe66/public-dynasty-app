@@ -21,6 +21,8 @@ def captured():
     'The entire offensive contribution was 1.4 points combined.',
     'Three players all individually outscored what some full rosters managed.',
     'All totals below are optimized-lineup projections.',
+    'No projected lineup is worse than OwnerB brings into the final.',
+    'No projected lineup totals were supplied, but the projected lineup for OwnerB is 140.',
     'OwnerB (2-0) hosts the struggling OwnerE (1-1).',
     'OwnerH hosts OwnerC.',
 ])
@@ -58,6 +60,8 @@ def test_projection_language_requires_outlook_packet(captured):
     'Sample Quarterback and Sample Tight End contributed 15 points combined.',
     'If OwnerH wins, the playoff cutoff still depends on other games.',
     'All totals below are actual Week 2 scores.',
+    "*no projected lineup totals were supplied for the upcoming round, so i'll keep this brief.*",
+    'No projected lineup totals are available for the upcoming round. These are scheduled matchups.',
     'OwnerC: your tight end and your QB1 combine for fewer points than Sample Leader had by himself. OwnerH won his game.',
 ])
 def test_valid_distinctions_and_rounded_margin_are_allowed(captured, claim):

@@ -12,6 +12,15 @@ def normalized(text):
     return text.replace('**', '').replace('__', '').replace('’', "'").casefold()
 
 
+# "No projected lineup totals were supplied" makes no projection claim. The
+# writer kept answering the finding below with that sentence, and the finished
+# recap was thrown away over it.
+_NO_PROJECTIONS = re.compile(
+    r"\bno (?:saved |optimized |official )?(?:projected lineup(?: (?:totals?|scores?|points|numbers|figures))?"
+    r"|lineup projections?) (?:is|are|was|were|have been) (?:currently |yet )?"
+    r"(?:supplied|available|provided|included|saved)\b")
+
+
 def claim_findings(text, facts, outlook=None):
     packet = facts.to_dict()
     source = packet.get('source_snapshot') or {}
@@ -40,7 +49,8 @@ def claim_findings(text, facts, outlook=None):
             reject(paragraph, 'An entire NFL-team contribution requires complete membership evidence; name the exact players and their subtotal instead.')
         if re.search(r'\bindividually outscor\w*\b[^.!?\n]{0,80}\b(?:full|entire) rosters?\b', paragraph):
             reject(paragraph, 'Individual-versus-team comparisons need named individual scores and named team totals; do not confuse a combined subtotal with individual scores.')
-        if re.search(r'\b(?:projected lineup|(?:optimized[- ]?)?lineup projections?)\b', paragraph) and outlook is None:
+        if re.search(r'\b(?:projected lineup|(?:optimized[- ]?)?lineup projections?)\b',
+                      _NO_PROJECTIONS.sub(' ', paragraph)) and outlook is None:
             reject(paragraph, 'No saved outlook projection packet supports this projection claim; describe scheduled matchups and record implications only.')
         for matchup in (packet.get('standings_race') or {}).get('upcoming_matchups', []):
             left, right = normalized(matchup['side_a']), normalized(matchup['side_b'])
