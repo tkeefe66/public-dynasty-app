@@ -673,3 +673,34 @@ async def test_a_video_for_an_earlier_week_still_waits_when_its_written_recap_do
             holds[week] = row.hold
         assert holds[3] == "historical_approval_required" and holds[4] != "historical_approval_required"
     planner._history_memo.clear()
+
+
+@pytest.mark.asyncio
+async def test_one_weeks_failed_read_holds_that_week_only(maker, tmp_path, enabled, free_sources):
+    # Mutation: mark every week of the league as failed, so each waits a day more.
+    from app.services.generation.recap_models import RecapEpisode
+    from app.services.recap_video.collector import collect_recap
+    from app.services.recap_video.contracts import EpisodeKey
+    from app.services.recap_video.readiness import observe_period
+    await seed_job(maker)
+    @asynccontextmanager
+    async def fence():
+        async with maker.begin() as db:
+            yield db
+    start = int(datetime(2026, 10, 13, 14, tzinfo=timezone.utc).timestamp())
+    async with maker.begin() as db:
+        (await db.get(LeagueSeason, "synthetic")).latest_week = 4
+        earlier = {**snapshot(), "week": 3, "period_id": "3", "nfl_weeks": [3]}
+        ident = await observe_period(db, EpisodeKey("series", 2026, "3"), earlier, start)
+        row = await db.get(RecapEpisode, ident)
+        row.next_observation_at = start + 86400
+        before = (row.lifecycle, row.hold, row.observed_at, row.stable_since)
+    assert before[1] != "source_error"
+    free_sources.fail_matchups = True
+    with pytest.raises(RuntimeError, match="recap_collection_failed: matchups:4:unavailable"):
+        await collect_recap(free_sources, "synthetic", tmp_path, fence, start + 60)
+    async with maker() as db:
+        row = await db.get(RecapEpisode, ident)
+        assert (row.lifecycle, row.hold, row.observed_at, row.stable_since) == before
+        failed = await db.scalar(select(RecapEpisode).where(RecapEpisode.period_id == "4"))
+        assert failed.hold == "source_error"

@@ -158,12 +158,18 @@ async def _settled_games(db, episode_id) -> dict:
             if g.get("completed") is True}
 
 
+class WeekFailed(RuntimeError):
+    """One week's own source failed, and that week already recorded it."""
+
+
 async def collect_recap(client, league_id, cache_dir, fence, now: int, *, force=False) -> bool:
     """Invalidation also covers malformed source shapes and unexpected errors."""
     try:
         return await _collect_recap(client, league_id, cache_dir, fence, now, force=force)
     except Exception as exc:
-        if fence is not None:
+        # A failed read of one week says nothing about the others. Holding them
+        # all cost ten earlier weeks a day each on 2026-12-25.
+        if fence is not None and not isinstance(exc, WeekFailed):
             async with fence() as db:
                 rows = list((await db.scalars(select(RecapEpisode).where(
                     RecapEpisode.league_id == league_id, RecapEpisode.observed_at < now,
@@ -409,5 +415,5 @@ async def _collect_recap(client, league_id, cache_dir, fence, now: int, *, force
         else:
             failure.extend(period_errors)
     if failure:
-        raise RuntimeError("recap_collection_failed: " + "; ".join(dict.fromkeys(failure)))
+        raise (RuntimeError if errors else WeekFailed)("; ".join(dict.fromkeys(failure)))
     return True
