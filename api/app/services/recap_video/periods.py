@@ -14,6 +14,21 @@ from sleeper_dynasty.engine.lineup import BENCH_SLOTS, SLOT_ELIGIBILITY
 log = logging.getLogger(__name__)
 
 
+# Holds that a second look can clear: the week was read once and must be seen
+# unchanged an hour later, or one of its sources did not answer.
+LOOK_AGAIN = ("facts_unstable", "source_error", "schedule_incomplete", "schedule_inventory_unqualified",
+              "games_unresolved", "bracket_unavailable")
+LOOK_AGAIN_AFTER = 3600
+
+
+def observation_due(row, now: int) -> bool:
+    """Settled weeks keep their own calendar. A week still waiting to settle does
+    not: an old week was looked at once a day, so its recap was a day late for
+    each look it needed (28 weeks of two leagues, 2026-12-26)."""
+    return row.next_observation_at <= now or (
+        row.hold in LOOK_AGAIN and row.observed_at + LOOK_AGAIN_AFTER <= now)
+
+
 def next_reconciliation(eligible_at: int, now: int) -> int:
     release = datetime.fromtimestamp(eligible_at or now, ZoneInfo("America/Denver"))
     friday = release.date() + timedelta(days=(4 - release.weekday()) % 7)

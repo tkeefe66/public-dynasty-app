@@ -18,7 +18,7 @@ from app.services.generation.models import (
     ProviderAttempt,
     stamp,
 )
-from app.services.generation.self_repair import MAX_RESUMES, MAX_WRITES, sweep
+from app.services.generation.self_repair import DAILY_WRITES, MAX_RESUMES, MAX_WRITES, sweep
 
 from tests.test_generation_admin import admin_db as repair_db  # noqa: F401
 
@@ -97,15 +97,25 @@ def test_writing_that_cannot_continue_is_closed_and_written_again(repair_db, rea
     assert (row.state, row.reason) == ("cancelled", REWRITE)
 
 
-def test_a_failed_fact_check_is_written_again_three_times_then_reported(repair_db):  # noqa: F811
-    # Mutation: drop the bound and one unwritable story is bought on every sweep.
-    for n in range(MAX_WRITES - 1):
+@pytest.mark.parametrize("before,wait", [(MAX_WRITES - 1, 86400), (MAX_WRITES + DAILY_WRITES - 1, 7 * 86400)])
+def test_a_failed_fact_check_slows_down_and_never_stops_for_the_owner(repair_db, before, wait):  # noqa: F811
+    # Mutation: drop the wait and one unwritable story is bought on every sweep,
+    # or stop for good and it waits for a person who was told nothing needs them.
+    for n in range(before):
         add(repair_db, f"try{n}", "cancelled", REWRITE, subject="story", calls=2)
     add(repair_db, "last", "needs_attention", "execution_failed", subject="story", calls=2)
+    result = run_sweep(repair_db, later=wait - 60)
+    assert (result["retrying"], result["failed"], result["cleared"]) == (1, 0, 0)
+    assert result["needs_owner"] == {} and self_repair.STATUS["slow"] == ["last"]
+    assert run_sweep(repair_db, later=wait + 60)["cleared"] == 1
+    assert (job(repair_db, "last").state, job(repair_db, "last").reason) == ("cancelled", REWRITE)
+
+
+def test_restored_work_is_the_one_thing_left_to_the_owner(repair_db):  # noqa: F811
+    # Mutation: rewrite it and something already paid for is bought twice.
+    add(repair_db, "restored", "held", "restore_reapproval_required")
     result = run_sweep(repair_db)
-    assert (result["failed"], result["cleared"]) == (1, 0)
-    assert list(result["needs_owner"]) == ["job:last"]
-    assert self_repair.STATUS["failed"] == ["last"]
+    assert result["failed"] == 1 and list(result["needs_owner"]) == ["job:restored"]
 
 
 def test_try_again_earns_a_full_new_round_of_writes(repair_db):  # noqa: F811
@@ -199,10 +209,10 @@ def test_an_older_version_never_replaces_a_newer_one(repair_db):  # noqa: F811
     assert load(repair_db, GenerationOutbox, "out").delivered
 
 
-def test_a_page_that_cannot_be_saved_is_reported_after_five_tries(repair_db):  # noqa: F811
+def test_a_page_that_cannot_be_saved_is_tried_daily_after_five_tries(repair_db):  # noqa: F811
     published(repair_db, retries=5)
     result = run_sweep(repair_db, later=-stamp() + 1000)
-    assert result["failed"] == 1 and list(result["needs_owner"]) == ["publish:out"]
+    assert result["retrying"] == 1 and result["needs_owner"] == {}
 
 
 def test_a_job_whose_member_was_removed_is_not_hidden(repair_db):  # noqa: F811
@@ -263,7 +273,7 @@ def test_a_free_import_stuck_on_a_lost_sign_in_is_closed_so_the_next_one_can_sta
     assert (job(repair_db, "import").state, result["cleared"]) == ("cancelled", 1)
 
 
-def test_giving_up_is_logged_once_and_an_unpriced_answer_is_described_without_content(repair_db, caplog):  # noqa: F811
+def test_slowing_down_is_logged_once_and_an_unpriced_answer_is_described_without_content(repair_db, caplog):  # noqa: F811
     for n in range(MAX_WRITES - 1):
         add(repair_db, f"try{n}", "cancelled", REWRITE, subject="odd", calls=2)
     add(repair_db, "odd", "needs_attention", "pricing_unknown", calls=1)
@@ -271,10 +281,10 @@ def test_giving_up_is_logged_once_and_an_unpriced_answer_is_described_without_co
         receipt_json=json.dumps({"status": 200, "headers": {},
             "body": json.dumps({"model": "m-2", "content": [{"text": "private prose"}]})}))
     with caplog.at_level("INFO", logger=self_repair.log.name):
-        run_sweep(repair_db)
-        run_sweep(repair_db)
+        run_sweep(repair_db, later=80000)
+        run_sweep(repair_db, later=80000)
     lines = [r.getMessage() for r in caplog.records]
-    assert len([line for line in lines if "gave up" in line and "operation=odd" in line]) == 1
+    assert len([line for line in lines if "slowed down" in line and "operation=odd" in line]) == 1
     line = next(line for line in lines if "unpriced request" in line)
     assert "answered_model=m-2" in line and "'input_tokens': 9" in line and "'new_field': ['a']" in line
     assert "private prose" not in line

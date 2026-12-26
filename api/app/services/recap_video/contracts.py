@@ -147,7 +147,36 @@ async def _article_facts_current(db, episode, article):
     from app.services.recap_video.readiness import result_digest
     from app.services.recap_video.text_authority import current_source
     original = (json.loads(article.payload_json).get("facts") or {}).get("source_snapshot")
-    return bool(original and result_digest(original) == result_digest(await current_source(db, episode, last_valid=True)))
+    source = await current_source(db, episode, last_valid=True)
+    if original:
+        return result_digest(original) == result_digest(source)
+    return _same_games(json.loads(article.payload_json).get("facts") or {}, source)
+
+
+def _same_games(facts, source) -> bool:
+    """An article older than stored snapshots still lists each game's score.
+
+    Its names may since have changed, so a game is recognised by its two totals,
+    within the point that later corrections move them. A game closer than those
+    corrections is recognised only when it also names the same winner.
+    """
+    from app.services.recap_video.collector import edition_from_snapshot
+    def games(rows):
+        return [(float(g["winner_points"]), float(g["loser_points"]), g.get("winner"), bool(g.get("tied"))) for g in rows]
+    try:
+        written = games(facts.get("matchups") or [])
+        current = games(edition_from_snapshot(source, generated_at=0)["facts"]["matchups"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    if not written or len(written) != len(current):
+        return False
+    for won, lost, name, tied in written:
+        same = [g for g in current if abs(g[0] - won) <= 1 and abs(g[1] - lost) <= 1 and g[3] == tied
+                and (tied or abs(won - lost) > 2 or g[2] == name)]
+        if len(same) != 1:
+            return False
+        current.remove(same[0])
+    return True
 
 
 async def _published_article(db, episode):
@@ -248,12 +277,21 @@ async def require_script_inputs(db, series_id, league_id, payload, *, cache_dir=
     return row
 
 
+def _receipt_input(attempt, name):
+    import json
+    receipt = json.loads(json.loads(attempt.receipt_json)["body"])
+    blocks = [b for b in receipt["content"] if b.get("type") == "tool_use"]
+    if receipt.get("stop_reason") != "tool_use" or len(blocks) != 1 or blocks[0]["name"] != name:
+        raise ValueError()
+    return blocks[0]["input"]
+
+
 def require_approved_script(payload, saved, attempts):
     """Tie approved structured output to the actual immutable receipt checkpoints."""
     import json
     from app.services.generation.store import Held
     from sleeper_dynasty.engine.recap_video_claims import validate_script
-    from sleeper_dynasty.engine.recap_review_findings import review_accepts
+    from sleeper_dynasty.llm.recap_video_disputed import finish_script
     from sleeper_dynasty.llm.recap_video_writer import Script, Review
     try:
         script = payload["script"]
@@ -262,19 +300,16 @@ def require_approved_script(payload, saved, attempts):
         from sleeper_dynasty.engine.recap_narration import narration_chunks
         narration_chunks(normalized)
         final = Review.model_validate(reviews[-1]).model_dump()
+        written = Script.model_validate(_receipt_input(attempts[-2], "submit_script")).model_dump()
+        accepted = finish_script(written, saved["claims"], saved["published_article"], final)[0]
         if (len(attempts) not in (2, 4) or len(reviews) != len(attempts) // 2
-                or not review_accepts(normalized, saved["claims"], final)
+                or normalized != accepted
                 or set(final["checked_segment_ids"]) != {"opening", "closing", *[s["id"] for s in normalized["segments"]]}
                 or validate_script(normalized, saved["claims"], saved["published_article"])
                 or any(payload.get(k) != saved[k] for k in ("claims", "episode_id", "source_digest", "recap_facts_digest"))
                 or payload.get("article_digest") != saved["published_article"]["digest"]):
             raise ValueError()
-        for attempt, name, expected, schema in ((attempts[-2], "submit_script", normalized, Script),
-                                                (attempts[-1], "review_script", final, Review)):
-            receipt = json.loads(json.loads(attempt.receipt_json)["body"])
-            blocks = [b for b in receipt["content"] if b.get("type") == "tool_use"]
-            if (receipt.get("stop_reason") != "tool_use" or len(blocks) != 1 or blocks[0]["name"] != name
-                    or schema.model_validate(blocks[0]["input"]).model_dump() != expected):
-                raise ValueError()
+        if Review.model_validate(_receipt_input(attempts[-1], "review_script")).model_dump() != final:
+            raise ValueError()
     except (ValueError, TypeError, KeyError, IndexError):
         raise Held("recap_script_unapproved") from None

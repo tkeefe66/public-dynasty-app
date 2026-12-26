@@ -63,7 +63,7 @@ async def retry_publication(db, row: GenerationOutbox, actor: str) -> None:
 
 
 async def try_again(db, ident: str, actor: str) -> dict:
-    """One more round for something the app has given up on."""
+    """Start again something only the owner can release, such as work in a restored database."""
     await lock_control(db)
     outbox = await db.get(GenerationOutbox, ident)
     if outbox:
@@ -117,5 +117,5 @@ def cause(reason: str) -> str:
     for pattern, text in CAUSES:
         if re.search(pattern, reason):
             return text
-    return "The text did not pass its fact check after every try."
+    return "The text has not passed its fact check yet."
 

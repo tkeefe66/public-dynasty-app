@@ -451,7 +451,9 @@ export interface WritingStatus {
   /** When the writing service is asked again, or 0. Unix seconds. */
   service_retry_at: number;
   failed: { id: string; league_id: string; league_name: string | null; feature: string;
-    about: string; cause: string; since: number }[];
+    about: string; cause: string; since: number;
+    /** The app keeps trying this by itself; nobody has to do anything. */
+    automatic: boolean }[];
   reconnect: { league_id: string; name: string | null; members: { name: string; reason: string }[] }[];
   checked_at: number;
 }

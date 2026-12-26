@@ -86,7 +86,8 @@ class Gateway:
                 raise Held("feature_unsupported")
             if job.actor_kind == "scheduler" and job.feature == "recap_video":
                 from app.services.generation.planner import automatic_eligibility
-                reason = await automatic_eligibility(db, season, job.feature, json.loads(job.payload_json), stamp())
+                reason = await automatic_eligibility(db, season, job.feature, json.loads(job.payload_json), stamp(),
+                                                     started=bool(job.calls))
                 if reason:
                     raise Held(reason)
             elif job.actor_kind == "scheduler" and not job.calls:

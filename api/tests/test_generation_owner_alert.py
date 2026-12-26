@@ -44,7 +44,7 @@ def test_one_email_for_a_new_problem_and_none_while_it_just_sits_there(alert_db,
     assert send(alert_db, A, T + MIN_GAP * 3, sent) is False
     assert len(sent) == 1
     text = sent[0][1]["text"]
-    assert "1 thing needs you" in text and "try again" in text
+    assert "1 thing needs you" in text and "/admin" in text
     assert sent[0][1]["to"] == ["owner@example.com"]
 
 

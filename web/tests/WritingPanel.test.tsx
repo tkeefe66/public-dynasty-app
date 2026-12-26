@@ -10,7 +10,7 @@ const budget = { monthly_budget_usd: 50, month_to_date_usd: 12.5, budget_remaini
 const base: WritingStatus = { writing_on: true, server_paused: false, working: 0, waiting_for_limit: 0,
   service_retry_at: 0, failed: [], reconnect: [], checked_at: 0 };
 const failed = { id: "job-1", league_id: "synthetic", league_name: "Synthetic League", feature: "analyst",
-  about: "Week 4, 2026", cause: "The text did not pass its fact check after every try.", since: 1_790_000_000 };
+  about: "Week 4, 2026", cause: "The text did not pass its fact check after every try.", since: 1_790_000_000, automatic: false };
 
 beforeEach(() => { vi.clearAllMocks(); vi.mocked(writingStatus).mockResolvedValue(base); });
 afterEach(cleanup);
@@ -38,7 +38,17 @@ it("switches writing off and back on with one button and no reason to type", asy
   await waitFor(() => expect(setWriting).toHaveBeenLastCalledWith(true));
 });
 
-it("offers one more try on what the app gave up on, and drops it once taken", async () => {
+it("never asks the owner to act on something the app is still retrying", async () => {
+  // Mutation: put a button beside work that needs nobody.
+  vi.mocked(writingStatus).mockResolvedValue({ ...base, failed: [{ ...failed, automatic: true }] });
+  render(<WritingPanel budget={budget} />);
+  expect(await screen.findByText(/Nothing needs you/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: /Try again/ })).not.toBeInTheDocument();
+  expect(screen.getByText("1 piece is being written again")).toBeVisible();
+  expect(screen.getByText("Weekly recap: Week 4, 2026")).toBeInTheDocument();
+});
+
+it("offers a button only for work held by a restore, and drops it once taken", async () => {
   vi.mocked(writingStatus).mockResolvedValueOnce({ ...base, failed: [failed] });
   render(<WritingPanel budget={budget} />);
   expect(await screen.findByText("Weekly recap: Week 4, 2026")).toBeVisible();

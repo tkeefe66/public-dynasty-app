@@ -61,7 +61,7 @@ def test_the_saved_monthly_limit_becomes_fifty_and_is_audited(before):
 
 
 @pytest.mark.asyncio
-async def test_videos_are_off_unless_the_server_turns_them_on(maker, monkeypatch):
+async def test_the_server_can_switch_videos_off(maker, monkeypatch):
     # Mutation: hand a machine out, or prepare video work, while videos are off.
     from app.routes import media_worker
     from app.services.recap_video import workflow
@@ -73,6 +73,8 @@ async def test_videos_are_off_unless_the_server_turns_them_on(maker, monkeypatch
     async def body(*args):
         return None
     monkeypatch.delenv("TRADE_GRADER_VIDEOS_ENABLED", raising=False)
+    assert get_settings().videos_enabled is True  # owner decision 2026-12-26
+    monkeypatch.setenv("TRADE_GRADER_VIDEOS_ENABLED", "false")
     assert get_settings().videos_enabled is False
     monkeypatch.setattr(media_worker, "get_sessionmaker", forbidden)
     monkeypatch.setattr(media_worker, "parse", body)
@@ -160,9 +162,26 @@ async def test_playoff_recaps_are_new_content(maker, ready):
         (await db.get(LeagueSeason, "synthetic")).latest_week = 14
         db.add(RecapEpisode(episode_id="e", series_id="series", season=2026, period_id="15",
             league_id="synthetic", week=15, nfl_weeks_json="[15]", admitted_at=1))
-        await spend(db, 38_000_000)
+        await spend(db, 46_000_000)  # past every older share, on any day of the month
         assert [(await recap(db, week)).hold for week in (13, 14, 15, 16)] == [
             "monthly_limit_reserved", "monthly_limit_reserved", "", ""]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spent,holds", [(1_000_000, ["", ""]), (46_000_000, ["monthly_limit_reserved", ""])])
+async def test_older_videos_use_only_the_older_share(maker, monkeypatch, spent, holds):
+    # Mutation: let a season of videos spend what this week's recaps need.
+    async def whole(*args):
+        return True
+    monkeypatch.setattr("app.services.recap_video.video_scope.whole_season", whole)
+    await prepare(maker, 50.0)
+    async with maker.begin() as db:
+        season = await db.get(LeagueSeason, "synthetic")
+        season.latest_week = 4
+        await spend(db, spent)
+        series = await db.get(planner.LeagueSeries, "series")
+        assert [await planner.waiting_reason(db, series, season, "recap_video", {"season": 2026, "week": week})
+                for week in (3, 4)] == holds
 
 
 @pytest.mark.asyncio
@@ -173,7 +192,7 @@ async def test_queued_older_work_stops_at_its_share_of_the_limit(maker, monkeypa
     async with maker.begin() as db:
         job = await db.get(GenerationOperation, "job")
         job.actor_kind, job.payload_json = "scheduler", json.dumps({"event_at": 1, "week": 1, "season": 2026})
-        await spend(db, 26_000_000)
+        await spend(db, 46_000_000)
     transport = FakeTransport()
     with pytest.raises(Held, match="monthly_limit_reserved"):
         await Gateway(maker, transport, epoch="test-epoch").invoke("job", 1, 1, REQUEST)
@@ -184,7 +203,7 @@ async def test_queued_older_work_stops_at_its_share_of_the_limit(maker, monkeypa
 async def test_a_video_request_running_at_the_switch_off_is_ended(maker, monkeypatch):
     # Mutation: return early and it counts as running for its league forever.
     from app.services.recap_video import workflow
-    monkeypatch.delenv("TRADE_GRADER_VIDEOS_ENABLED", raising=False)
+    monkeypatch.setenv("TRADE_GRADER_VIDEOS_ENABLED", "false")
     await prepare(maker, 50.0)
     async with maker.begin() as db:
         db.add(RecapStage(id="stage", episode_id="e", revision=1, kind="narrate", script_id="s", operation_id="o",

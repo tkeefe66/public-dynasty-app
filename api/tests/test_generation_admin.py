@@ -85,9 +85,12 @@ def test_what_failed_is_listed_in_words_and_try_again_starts_it_over(client, adm
     change(admin_db, GenerationOperation, "job", state="needs_attention", reason="execution_failed",
         payload_json=json.dumps({"facts": {"sides": [{"owner_name": "Alice"}, {"owner_name": "Bob"}]}}))
     assert client.get(URL).json()["failed"] == []  # still being retried, so nothing to do
-    self_repair.STATUS["failed"] = ["job"]
+    self_repair.STATUS["slow"] = ["job"]
+    assert [row["automatic"] for row in client.get(URL).json()["failed"]] == [True]
+    self_repair.STATUS.update(failed=["job"], slow=[])
     (row,) = client.get(URL).json()["failed"]
     assert (row["id"], row["about"], row["feature"]) == ("job", "Alice and Bob", "trade_story")
+    assert row["automatic"] is False
     assert "fact check" in row["cause"]
     assert client.post(URL + "/try-again", json={"id": "job"}).json() == {"id": "job", "state": "queued"}
     assert client.get(URL).json()["failed"] == []

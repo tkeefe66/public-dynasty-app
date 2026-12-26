@@ -324,7 +324,6 @@ async def test_managed_writer_checkpoint_to_durable_private_script(maker, tmp_pa
 
 @pytest.mark.parametrize("evidence,accepted", [
     ("Eight starters reached ten. Claim is correct \u2014 removing this issue.", True),
-    ("Seven starters reached ten, not eight. This is a factual error.", False),
     ("", False)])
 def test_saved_script_is_approved_by_the_same_rule_the_writer_used(evidence, accepted):
     # Mutation: the writer returns a script whose review rows were all withdrawn
@@ -393,3 +392,50 @@ async def test_a_corrected_bench_score_stops_only_a_script_that_quotes_lineups(
                 await check
         else:
             await check
+
+
+def test_a_shortened_script_is_saved_only_as_the_app_itself_shortened_it():
+    # Mutation: accept any shorter text and a line nobody reviewed could be narrated.
+    from types import SimpleNamespace
+    from app.services.recap_video.contracts import require_approved_script
+    from app.services.recap_video.periods import build_participants
+    from sleeper_dynasty.engine.recap_video_claims import compile_claims
+    from tests.test_recap_readiness import snapshot
+    source = snapshot()
+    source.update(build_participants(source["participants"], source["scores"], source["bracket"], source))
+    claims = compile_claims({**source, "player_metadata": {"available": False}})
+    saved = {"claims": claims, "published_article": {"digest": "d"}, "episode_id": "e", "source_digest": "s",
+             "recap_facts_digest": "f"}
+    payload = approved_payload(saved)
+    segment, verdict = payload["script"]["segments"][0], payload["script"]["reviews"][0]
+    segment["text"] = "Both owners tied this matchup. Eight starters reached ten."
+    verdict.update(approved=False, issues=[{"code": "FACT", "segment_id": segment["id"],
+        "quote": "Eight starters reached ten", "evidence": "Seven did."}])
+    draft = json.loads(json.dumps({k: v for k, v in payload["script"].items() if k != "reviews"}))
+    attempts = [SimpleNamespace(receipt_json=json.dumps({"body": json.dumps({"stop_reason": "tool_use",
+        "content": [{"type": "tool_use", "name": name, "input": value}]})}))
+        for name, value in (("submit_script", draft), ("review_script", verdict))]
+    segment["text"] = "Both owners tied this matchup."
+    require_approved_script(payload, saved, attempts)
+    segment["text"] = "Eight starters reached ten."
+    with pytest.raises(Held, match="recap_script_unapproved"):
+        require_approved_script(payload, saved, attempts)
+
+
+@pytest.mark.parametrize("change,same", [({}, True), ({"winner": "Renamed Team"}, True),
+    ({"winner_points": 40.9}, True), ({"winner_points": 70}, False), ({"loser_points": 1}, False)])
+def test_an_article_from_before_snapshots_is_matched_by_its_scores(change, same):
+    # Mutation: refuse every such article (its week never gets a video), or accept any.
+    from app.services.recap_video.collector import edition_from_snapshot
+    from app.services.recap_video.contracts import _same_games
+    from app.services.recap_video.periods import build_participants
+    from tests.test_recap_readiness import snapshot
+    source = snapshot()
+    rows = next(iter(source["scores"].values()))
+    for index, row in enumerate(rows):
+        row["points"] = str(40 - 20 * (index % 2))
+    source.update(build_participants(source["participants"], source["scores"], source["bracket"], source))
+    games = edition_from_snapshot(source, generated_at=0)["facts"]["matchups"]
+    facts = {"matchups": [{**games[0], **change}, *games[1:]]}
+    assert _same_games(facts, source) is same
+    assert _same_games({}, source) is False

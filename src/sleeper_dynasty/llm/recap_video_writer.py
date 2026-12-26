@@ -11,6 +11,7 @@ from sleeper_dynasty.engine.recap_review_findings import review_accepts, settle_
 from sleeper_dynasty.engine.recap_video_claims import validate_script
 from sleeper_dynasty.engine.recap_narration import narration_chunks
 from sleeper_dynasty.llm.managed import DeniedClient
+from sleeper_dynasty.llm.recap_video_disputed import finish_script
 from sleeper_dynasty.llm.recap_video_tables import GUIDANCE, video_tables
 
 log = logging.getLogger(__name__)
@@ -158,7 +159,14 @@ class RecapVideoWriter:
                     stage, len(settled), len(standing))
             issues.extend(standing)
             if stage == self.max_calls:
-                log.warning("Recap video script held after stage=%s issues=%s", stage, [i["code"] for i in issues])
-                raise ScriptHold(issues)
+                try:
+                    finished, removed, unplaced = finish_script(script, claims, published_article, verdict)
+                except ValueError as exc:
+                    log.warning("Recap video script held after stage=%s issues=%s: %s",
+                        stage, [i["code"] for i in issues], exc)
+                    raise ScriptHold(issues) from exc
+                log.warning("Recap video script kept without its disputed lines removed=%s unplaced=%s",
+                    removed, [i["code"] for i in unplaced])
+                return {**finished, "reviews": reviews}
             script = self._call(3, {**evidence, "script": script, "issues": issues})
         raise AssertionError("Unreachable bounded script contract")

@@ -15,7 +15,7 @@ from app.services.generation.recap_models import RecapEpisode, RecapObservation,
 from app.services.generation.store import digest, dump, lock_control
 from app.services.name_override_store import NameOverrideStore
 from app.services.recap_video.contracts import EpisodeKey
-from app.services.recap_video.periods import carried_weeks, build_participants, period_release, scoring_period
+from app.services.recap_video.periods import carried_weeks, build_participants, observation_due, period_release, scoring_period
 from app.services.recap_video import readiness
 from sleeper_dynasty.api.nfl_inventory import fetch_inventory, week_evidence
 from sleeper_dynasty.api.nfl_schedule import EspnPaused, fetch_week_evidence
@@ -220,7 +220,7 @@ async def _collect_recap(client, league_id, cache_dir, fence, now: int, *, force
         existing = list((await db.scalars(select(RecapEpisode).where(
             RecapEpisode.league_id == league_id, RecapEpisode.season == season.season,
             RecapEpisode.lifecycle != "complete"))).all())
-        due = [r for r in existing if force or r.next_observation_at <= now]
+        due = [r for r in existing if force or observation_due(r, now)]
         known = set((await db.scalars(select(RecapEpisode.period_id).where(
             RecapEpisode.league_id == league_id, RecapEpisode.season == season.season))).all())
         from app.services.generation.planner import history_auto

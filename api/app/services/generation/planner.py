@@ -1,6 +1,7 @@
 """Observe free snapshots. Only semantic events can authorize managed work."""
 import json
-from datetime import datetime
+from calendar import monthrange
+from datetime import datetime, timezone
 from pathlib import Path
 
 from sqlalchemy import func, select
@@ -17,12 +18,20 @@ from app.services.generation.registry import register_entry
 from app.services.generation.store import digest, dump, lock_control
 
 
-# Older content is written too, inside the monthly limit. Stories and blurbs
-# stop once half the limit is committed, the Weekly Analyst at three quarters.
-# The rest is kept for this month's new games and trades.
-HISTORY_AUTO = ("trade_story", "gm_rating_blurb", "franchise_blurb", "analyst")
-_KEEP_FREE = {"analyst": 4}  # the limit divided by this is never spent on history
+# Older content is written too, inside the monthly limit. This share of the
+# limit is kept from it for new games and trades: (on the first day of the
+# month, at least). It shrinks with the days left, because what is unspent on
+# the last day helps nobody. Recaps may go furthest, then videos, then the rest.
+KEEP_FREE = {"analyst": (0.25, 0.10), "recap_video": (0.35, 0.15), "trade_story": (0.50, 0.20),
+             "gm_rating_blurb": (0.50, 0.20), "franchise_blurb": (0.50, 0.20)}
 _history_memo: dict = {}
+
+
+def kept_free(feature, now) -> float:
+    day = datetime.fromtimestamp(now, timezone.utc)
+    days = monthrange(day.year, day.month)[1]
+    first, least = KEEP_FREE[feature]
+    return max(least, first * (days - day.day + 1) / days)
 
 
 async def history_auto(db, feature, now=None) -> bool:
@@ -31,7 +40,7 @@ async def history_auto(db, feature, now=None) -> bool:
     It stops once the share of the monthly limit kept for new content is all
     that is left. With no limit set nothing would bound it, so it waits.
     """
-    if feature not in HISTORY_AUTO:
+    if feature not in KEEP_FREE:
         return False
     now = stamp() if now is None else now
     if _history_memo.get("until", 0) <= now or _history_memo.get("db") != id(db.bind):
@@ -40,7 +49,7 @@ async def history_auto(db, feature, now=None) -> bool:
         _history_memo.update(until=now + 30, db=id(db.bind), cap=app["month_microusd"],
                              left=app["balance"]["remaining_microusd"])
     cap, left = _history_memo["cap"], _history_memo["left"]
-    return bool(cap) and left is not None and left * _KEEP_FREE.get(feature, 2) > cap
+    return bool(cap) and left is not None and left > cap * kept_free(feature, now)
 
 
 async def observe(db, *, series_id, league_id, feature, subject, event, payload):
@@ -116,9 +125,11 @@ async def waiting_reason(db, series, season, feature, payload, now=None) -> str:
         return "past_season"
     if feature == "recap_video":
         from app.services.recap_video.video_scope import whole_season
-        if await whole_season(db, series.id, payload) or int(payload.get("week") or 0) >= season.latest_week:
+        if int(payload.get("week") or 0) >= await newest_week(db, season):
             return ""
-        return "past_week"
+        if not await whole_season(db, series.id, payload):
+            return "past_week"
+        return "" if await history_auto(db, feature, now) else "monthly_limit_reserved"
     if season.season == current and is_new(
             await newest_week(db, season) if feature == "analyst" else season.latest_week,
             season, feature, payload, now):
@@ -126,7 +137,7 @@ async def waiting_reason(db, series, season, feature, payload, now=None) -> str:
     return "" if await history_auto(db, feature, now) else "monthly_limit_reserved"
 
 
-async def automatic_eligibility(db, season, feature, payload, now):
+async def automatic_eligibility(db, season, feature, payload, now, *, started=False):
     if feature == "recap_video":
         from app.services.recap_video.contracts import require_script_inputs
         from app.services.generation.store import Held
@@ -134,9 +145,10 @@ async def automatic_eligibility(db, season, feature, payload, now):
             from app.services.recap_video.workflow import require_script_preflight
             await require_script_preflight(db, payload)
             await require_script_inputs(db, season.series_id, season.league_id, payload, automatic=True)
-            return ""
         except Held as exc:
             return exc.code
+        if started:
+            return ""  # Never stop a script halfway to save room.
     if feature == "analyst":
         from app.services.recap_video.readiness import require_readiness
         from app.services.generation.store import Held

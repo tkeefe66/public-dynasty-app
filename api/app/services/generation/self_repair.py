@@ -6,13 +6,14 @@ The worker sweeps every stopped job every five minutes:
   closed, so the next import can start under a member who is connected.
 - Writing interrupted by something passing (a restart, a pause, a file that was
   busy) continues from where it stopped. Answers already paid for are reused.
-- Writing that failed is closed and written again, three times at most.
+- Writing that failed is closed and written again: three times quickly, then
+  once a day for a week, then once a week. It never stops for a person.
 - Writing a full monthly limit stopped continues once there is room.
 - Finished writing that did not reach the page is put there again, which makes
   no AI request.
 
-What is left after all of that is reported as failed. The owner gets one email,
-and the admin page lists it with a Try again button.
+The owner is asked for two things only: a Yahoo sign-in a member has to renew,
+and work in a restored database, which may not know what was already paid for.
 """
 import json
 import logging
@@ -36,7 +37,8 @@ ACTOR = "self-repair"
 INTERVAL = 300
 MAX_RESUMES = 4
 MAX_WRITES = 3
-MAX_CLOSED = 12  # attempts that never sent a request cost nothing, but must still end
+MAX_CLOSED = 12  # attempts that never sent a request cost nothing, but must still slow down
+DAILY_WRITES = 7  # one a day after the quick ones, then one a week
 DELAYS = (300, 1800, 7200, 21600)
 LIMIT_RECHECK = 6 * 3600
 LIMIT_REASONS = ("monthly_limit_reached", "monthly_limit_reserved", "legacy_budget_reached", "legacy_budget_unknown",
@@ -108,7 +110,7 @@ async def _replaced(db, job) -> bool:
 
 
 async def repair_job(db, job, control, now: int) -> str:
-    """Return repaired, cleared, waiting, failed or reconnect for one stopped job."""
+    """Return repaired, cleared, waiting, retrying, failed or reconnect for one stopped job."""
     free = job.kind in FREE_REFRESH_KINDS
     link = await job_link(db, job)
     if link == "lost":
@@ -167,7 +169,10 @@ async def repair_job(db, job, control, now: int) -> str:
         if latest and _period(latest) != _period(job):
             # Last week's blurb would otherwise block this week's.
             return await _write_again(db, job, "Newer content has replaced this")
-        return "failed"
+        slow = sent < MAX_WRITES + DAILY_WRITES and total < MAX_CLOSED + DAILY_WRITES
+        if now < job.updated_at + (86400 if slow else 7 * 86400):
+            return "retrying"
+        return await _write_again(db, job, f"Attempt {total} did not finish; writing it again")
     if not _due(job, now, total - 1):
         return "waiting"
     return await _write_again(db, job, f"Attempt {total} did not finish; writing it again")
@@ -184,7 +189,7 @@ async def repair_publication(db, outbox, artifact, now: int) -> str:
     last = await db.scalar(select(func.max(GenerationAudit.created_at)).where(
         GenerationAudit.action == "projection_retry", GenerationAudit.target == outbox.id)) or 0
     if tries >= controls.PUBLISH_RETRIES and now < last + 86400:
-        return "failed"  # Still tried once a day, for a cause that clears later.
+        return "retrying"  # Once a day, for a cause that clears later.
     if now < last + DELAYS[min(tries, len(DELAYS) - 1)]:
         return "waiting"
     await controls.retry_publication(db, outbox, ACTOR)
@@ -209,19 +214,20 @@ async def log_unpriced(db, job_id: str):
 
 
 async def failures(db) -> list[dict]:
-    """Everything the last sweep gave up on that is still stopped."""
+    """What failed its quick tries. Only a row that is not ``automatic`` needs the owner."""
     rows = []
-    for ident in STATUS.get("failed", []):
+    asked = STATUS.get("failed", [])
+    for ident in [*asked, *STATUS.get("slow", [])]:
         job = await db.get(GenerationOperation, ident)
         if job and job.state in ("held", "needs_attention"):
             rows.append({"id": job.id, "league_id": job.league_id, "feature": job.feature or job.kind,
                          "about": controls.label(job), "cause": controls.cause(job.reason),
-                         "since": job.updated_at})
+                         "since": job.updated_at, "automatic": ident not in asked})
     for outbox, artifact in await controls.failed_publications(db):
         if await controls.publication_retries(db, outbox.id) >= controls.PUBLISH_RETRIES:
             rows.append({"id": outbox.id, "league_id": artifact.league_id, "feature": artifact.feature,
                          "about": controls.label(artifact), "cause": controls.cause("projection_failed"),
-                         "since": outbox.created_at})
+                         "since": outbox.created_at, "automatic": True})
     return rows
 
 
@@ -234,9 +240,10 @@ async def sweep(db, now: int | None = None) -> dict:
     jobs = (await db.scalars(select(GenerationOperation).where(
         GenerationOperation.state.in_(("held", "needs_attention")))
         .order_by(GenerationOperation.created_at).limit(200))).all()
-    counts = {"repaired": 0, "cleared": 0, "waiting": 0, "failed": 0, "reconnect": 0}
+    counts = {"repaired": 0, "cleared": 0, "waiting": 0, "retrying": 0, "failed": 0, "reconnect": 0}
     needs: dict = {}
     failed: list = []
+    slow: list = []
 
     async def assess(ident, action):
         try:
@@ -247,7 +254,7 @@ async def sweep(db, now: int | None = None) -> dict:
             return "waiting"
         except Exception:
             log.exception("self-repair could not assess %s", ident)
-            return "failed"
+            return "retrying"
 
     for job in jobs:
         ident, before = job.id, (job.state, job.reason)
@@ -260,18 +267,20 @@ async def sweep(db, now: int | None = None) -> dict:
                 log.info("self-repair gave up operation=%s kind=%s feature=%s league=%s was=%s/%s fingerprint=%s",
                          ident, job.kind, job.feature, job.league_id, *before, job.failure_fingerprint)
                 await log_unpriced(db, ident)
+        elif outcome == "retrying":
+            slow.append(ident)
+            if ident not in STATUS.get("slow", []):
+                log.info("self-repair slowed down operation=%s kind=%s feature=%s league=%s was=%s/%s fingerprint=%s",
+                         ident, job.kind, job.feature, job.league_id, *before, job.failure_fingerprint)
+                await log_unpriced(db, ident)
         elif outcome in ("repaired", "cleared"):
             log.info("self-repair %s operation=%s kind=%s feature=%s was=%s/%s",
                      outcome, ident, job.kind, job.feature, *before)
     for outbox, artifact in await controls.failed_publications(db):
-        ident, feature = outbox.id, artifact.feature
-        outcome = await assess(ident, repair_publication(db, outbox, artifact, now))
-        counts[outcome] += 1
-        if outcome == "failed":
-            needs["publish:" + ident] = owner_alert.describe(feature)
+        counts[await assess(outbox.id, repair_publication(db, outbox, artifact, now))] += 1
     for league in await leagues_needing_reconnect(db):
         needs["reconnect:" + league["league_id"]] = f"{league['name']}: a member needs to reconnect Yahoo"
-    result = {**counts, "checked_at": now, "failed": failed, "problems": await failure_ledger.top(db)}
+    result = {**counts, "checked_at": now, "failed": failed, "slow": slow, "problems": await failure_ledger.top(db)}
     STATUS.clear()
     STATUS.update(result)
     if counts["repaired"] or counts["cleared"]:

@@ -51,11 +51,11 @@ its undocumented news interface, so source availability is reported in the editi
 
 ---
 
-### Weekly recap video (switched off)
+### Weekly recap video
 
-Weekly videos are off until written recaps have run cleanly for a few weeks. The
-code and every published video are kept. `TRADE_GRADER_VIDEOS_ENABLED=true`
-turns new ones back on; their cost counts toward the same monthly limit. See the
+The leagues named in `TRADE_GRADER_VIDEO_LEAGUES` get a video for every week of
+the current season. The cost counts toward the same monthly limit, and
+`TRADE_GRADER_VIDEOS_ENABLED=false` stops new ones. See the
 [video runbook](docs/recap-video-operations.md) for the worker and storage.
 
 ## Architecture
@@ -359,8 +359,8 @@ Recaps, trade stories and profiles are written with nothing to approve. **Admin
 - one monthly limit for every writing and voice cost, $50 by default. Work over
   it waits and continues by itself. Older content stops earlier, so this week's
   writing has room;
-- **Needs you**, which lists only what the app could not fix after its own
-  retries, each with **Try again**, and Yahoo leagues that need a sign-in;
+- **Needs you**, which lists only Yahoo leagues that need a sign-in and work held
+  by a database restore. Failed writing is retried by the app until it passes;
 - where the money went.
 
 The owner also gets one email when something new lands on that list. If a server
@@ -596,7 +596,7 @@ One near-miss worth recording: the first scratch container silently failed to bi
 | `TRADE_GRADER_AUTO_REFRESH` | `true` | In-process scheduler that keeps cached leagues warm. Set `false` to disable. |
 | `TRADE_GRADER_REFRESH_INTERVAL_SECONDS` | `10800` | Auto-refresh interval (default 3 hours). |
 | `TRADE_GRADER_LLM_MONTHLY_BUDGET_USD` | `50` | The one monthly limit for writing and voice costs, until one is saved on the admin page. `0` removes it. |
-| `TRADE_GRADER_VIDEOS_ENABLED` | `false` | Makes new weekly videos when `true`. Published videos stay up either way. |
+| `TRADE_GRADER_VIDEOS_ENABLED` | `true` | Makes weekly videos for the leagues in `TRADE_GRADER_VIDEO_LEAGUES`. Published videos stay up either way. |
 | `TRADE_GRADER_LLM_MIN_INTERVAL_SECONDS` | `72000` | Minimum gap between LLM prose passes (default 20 hours; `0` disables the time throttle). The offseason gate skips prose regeneration independently of this. |
 | `TRADE_GRADER_AUTH_BACKEND_SECRET` | _(unset)_ | Shared HS256 secret the backend uses to verify the token minted by the web app. **Must equal the web `AUTH_BACKEND_SECRET`.** Without it every authenticated request 401s. |
 | `TRADE_GRADER_DATABASE_URL` | SQLite under cache dir | Identity DB (users, league memberships, sessions). Prod uses managed Postgres (`postgresql://…`, auto-normalized to `asyncpg`); unset falls back to a SQLite file. |

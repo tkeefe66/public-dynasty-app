@@ -20,9 +20,18 @@ async def prepare(maker, budget):
         await set_monthly_budget(db, budget)
 
 
-async def reason(maker, feature):
+async def reason(maker, feature, now=None):
     async with maker.begin() as db:
-        return await automatic_eligibility(db, await db.get(LeagueSeason, "synthetic"), feature, OLD, stamp())
+        return await automatic_eligibility(db, await db.get(LeagueSeason, "synthetic"), feature, OLD, now or stamp())
+
+
+def test_the_share_kept_for_new_content_shrinks_with_the_month():
+    # Mutation: keep it fixed and money nobody will use blocks the backfill on the 26th.
+    from datetime import datetime, timezone
+    day = lambda n: int(datetime(2026, 12, n, tzinfo=timezone.utc).timestamp())  # noqa: E731
+    kept = [[round(planner.kept_free(f, day(n)), 2) for n in (1, 16, 31)]
+            for f in ("analyst", "recap_video", "trade_story")]
+    assert kept == [[0.25, 0.13, 0.10], [0.35, 0.18, 0.15], [0.50, 0.26, 0.20]]
 
 
 @pytest.mark.asyncio
@@ -45,9 +54,13 @@ async def test_history_stops_once_half_the_monthly_limit_is_committed(maker):
         db.add(ProviderAttempt(id="spent", operation_id="job", stage=1, state="received",
             usage_state="known", cost_microusd=26_000_000, request_json="{}", created_at=stamp(),
             generation=1, request_digest="d", model="claude-haiku-4-5", receipt_json="{}"))
+    from datetime import datetime, timezone
+    today = datetime.now(timezone.utc)
+    first = int(datetime(today.year, today.month, 1, 12, tzinfo=timezone.utc).timestamp())
     async with maker.begin() as db:
-        assert not await history_auto(db, "trade_story")
-    assert await reason(maker, "trade_story") == "monthly_limit_reserved"
+        assert not await history_auto(db, "trade_story", first)
+        assert await history_auto(db, "analyst", first)
+    assert await reason(maker, "trade_story", first) == "monthly_limit_reserved"
 
 
 @pytest.mark.asyncio

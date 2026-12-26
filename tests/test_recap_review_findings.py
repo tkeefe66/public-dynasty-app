@@ -76,13 +76,15 @@ def test_a_false_order_complaint_needs_no_repair():
     assert len(client.requests) == 2
 
 
-def test_a_real_swap_is_held_even_when_the_reviewer_approves_it():
+def test_a_real_swap_is_never_narrated_even_when_the_reviewer_approves_it():
     # Mutation: leave swaps to the reviewer.
     claims, script = scripted("{b} beats {a}, {sa} to {sb}.")
     assert validate_script(script, claims, ARTICLE) == ["score_owner_swap:" + script["segments"][0]["id"]]
     client = Client([script, review(script), script, review(script)])
-    with pytest.raises(ScriptHold, match="score_owner_swap"):
-        RecapVideoWriter(client=client).write(claims, ARTICLE)
+    result = RecapVideoWriter(client=client).write(claims, ARTICLE)
+    assert validate_script(result, claims, ARTICLE) == []
+    assert result["segments"][0]["text"] != script["segments"][0]["text"]
+    assert "score_owner_swap" in client.requests[2]["messages"][0]["content"]
     # And the same complaint is not cleared when it is true.
     verdict = review(script, [order_complaint(script)])
     assert settle_review(script, claims, verdict)[0] == verdict["issues"]

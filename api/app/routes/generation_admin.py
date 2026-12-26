@@ -43,6 +43,7 @@ class Failure(BaseModel):
     about: str
     cause: str
     since: int
+    automatic: bool  # the app keeps trying this by itself
 
 
 class Reconnect(BaseModel):

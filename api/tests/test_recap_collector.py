@@ -520,6 +520,17 @@ async def test_earlier_weeks_nobody_collected_are_picked_up_a_few_at_a_time(
         assert await weeks() == (["2", "3", "4"] if step == 1 else ["1", "2", "3", "4"])
 
 
+@pytest.mark.parametrize("hold,since,due", [("facts_unstable", 3600, True), ("source_error", 3600, True),
+    ("facts_unstable", 3599, False), ("participant_incomplete", 3600, False), ("", 3600, False)])
+def test_a_week_that_only_needs_a_second_look_gets_it_after_an_hour(hold, since, due):
+    # Mutation: keep the daily calendar and every old week's recap is a day late per look.
+    from types import SimpleNamespace
+    from app.services.recap_video.periods import observation_due
+    row = SimpleNamespace(hold=hold, observed_at=1000, next_observation_at=1000 + 86400)
+    assert observation_due(row, 1000 + since) is due
+    assert observation_due(row, 1000 + 86400) is True
+
+
 @pytest.mark.asyncio
 async def test_an_earlier_week_gets_a_recap_but_no_video(maker):
     # Mutation: let the catch-up of written recaps start paid video work for every old week.

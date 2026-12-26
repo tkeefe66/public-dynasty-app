@@ -43,8 +43,8 @@ function summary(status: WritingStatus): string {
 
 /**
  * Everything the owner controls about writing, on one screen: the switch, the
- * one monthly limit, what the app has given up on, and which Yahoo sign-ins
- * have lapsed. There is nothing to approve here, on purpose.
+ * one monthly limit, what only a person can fix, and what is still being
+ * written again. There is nothing to approve here, on purpose.
  */
 export function WritingPanel({ budget }: { budget: BudgetStatus | null }) {
   const [status, setStatus] = useState<WritingStatus | null>(null);
@@ -85,7 +85,9 @@ export function WritingPanel({ budget }: { budget: BudgetStatus | null }) {
           action={<Button className="px-4" onClick={() => void load()}>Reload</Button>} />
       : <IndeterminateBar className="max-w-[220px]" label="Loading writing status" />;
   }
-  const needs = status.failed.length + status.reconnect.length;
+  const blocked = status.failed.filter((item) => !item.automatic);
+  const retrying = status.failed.filter((item) => item.automatic);
+  const needs = blocked.length + status.reconnect.length;
   return <div>
     <Section>
       <Panel className="flex flex-wrap items-center justify-between gap-4 p-5">
@@ -106,7 +108,7 @@ export function WritingPanel({ budget }: { budget: BudgetStatus | null }) {
 
     <Section>
       <SectionTitle title="Needs you" />
-      {!needs && <p className="text-prose text-body">Nothing needs you. The app retries problems by itself and lists here only what it couldn&apos;t fix.</p>}
+      {!needs && <p className="text-prose text-body">Nothing needs you. The app retries problems by itself.</p>}
       {!!needs && <Panel>
         {status.reconnect.map((league) => <Row key={league.league_id} cols="minmax(0,1fr) auto" className="gap-3 py-3 font-sans">
           <div className="min-w-0">
@@ -117,7 +119,7 @@ export function WritingPanel({ budget }: { budget: BudgetStatus | null }) {
           </div>
           <Button as="link" href="/leagues/add" className="flex-none px-4">Reconnect Yahoo</Button>
         </Row>)}
-        {status.failed.map((item) => <Row key={item.id} cols="minmax(0,1fr) auto" className="gap-3 py-3 font-sans">
+        {blocked.map((item) => <Row key={item.id} cols="minmax(0,1fr) auto" className="gap-3 py-3 font-sans">
           <div className="min-w-0">
             <p className="text-prose font-semibold text-ink">
               {FEATURES[item.feature] ?? "Writing"}{item.about ? `: ${item.about}` : ""}
@@ -132,6 +134,22 @@ export function WritingPanel({ budget }: { budget: BudgetStatus | null }) {
           </button>
         </Row>)}
       </Panel>}
+      {!!retrying.length && <details className="mt-4">
+        <summary className="min-h-tap cursor-pointer content-center text-prose font-semibold text-ink">
+          {count(retrying.length, "piece is", "pieces are")} being written again
+        </summary>
+        <Panel className="mt-3">
+          {retrying.map((item) => <Row key={item.id} cols="minmax(0,1fr)" className="py-3 font-sans">
+            <div className="min-w-0">
+              <p className="text-prose font-semibold text-ink">
+                {FEATURES[item.feature] ?? "Writing"}{item.about ? `: ${item.about}` : ""}
+              </p>
+              <p className="mt-0.5 text-prose text-body">{item.cause} The app tries again by itself.</p>
+              <p className="mt-0.5 text-figure text-dim">{item.league_name || item.league_id} · {day(item.since)}</p>
+            </div>
+          </Row>)}
+        </Panel>
+      </details>}
     </Section>
 
     {budget

@@ -42,10 +42,10 @@ class Settings(BaseSettings):
     recap_restore_epoch: str = ""
     recap_restore_evidence_digest: str = ""
     # Exact approved voice stays in protected configuration, never a fixture ID.
-    # Weekly videos are off everywhere until written recaps have run cleanly for
-    # a while (owner decision 2026-12-25). Nothing about them is prepared or
-    # bought while this is False; published videos stay watchable.
-    videos_enabled: bool = False
+    # Weekly videos, for the leagues named below (switched on again by the owner
+    # on 2026-12-26). Nothing about them is prepared or bought while this is
+    # False; published videos stay watchable.
+    videos_enabled: bool = True
     # League names (comma separated) that get a weekly video; every other league gets none.
     video_leagues: str = "Rico's Roughnecks"
     elevenlabs_voice_id: str = ""
