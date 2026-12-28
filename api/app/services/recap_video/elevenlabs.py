@@ -477,9 +477,10 @@ async def build_media_plan(db, artifact, evidence):
             or evidence["voice_digest"] != canonical([approved["config"], approved["metadata"]])
             or evidence["rate_digest"] != canonical(approved["rate_snapshot"])):
         raise Held("media_qualification_changed")
-    script = payload["script"]
+    from app.services.recap_video.spoken_anchors import media_script
     from media.timeline import scene_plan
     try:
+        script = media_script(payload)
         scene_plan(script, payload["claims"])
     except ValueError as exc:
         raise Held(str(exc).split(":")[0]) from None

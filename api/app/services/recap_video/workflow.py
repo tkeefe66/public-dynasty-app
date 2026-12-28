@@ -878,7 +878,10 @@ async def advance_media(maker):
                 # Media recovery belongs to the checkpoint/operation, never the
                 # source hold shared with the independently publishable article.
                 job = await db.get(GenerationOperation, script.operation_id)
-                if job:
+                if job and job.reason != exc.code:
+                    # Nothing else says why a finished script gets no video.
+                    log.warning("recap script waits for narration episode=%s reason=%s",
+                        episode.episode_id[:12], exc.code)
                     job.reason = exc.code
     from app.services.recap_video.qualification import advance_qualified_publication
     await advance_qualified_publication(maker)

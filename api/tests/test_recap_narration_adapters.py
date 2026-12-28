@@ -78,6 +78,27 @@ async def test_same_plan_different_account_cannot_qualify(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_script_that_never_names_its_game_is_still_narrated(maker, tmp_path, monkeypatch):
+    # Mutation: plan from the raw script. Three paid scripts waited unseen on 2026-12-28.
+    from tests.test_recap_speech_reviews import reviewed_artifact
+    from app.services.generation.models import ContentArtifact
+    from app.services.generation.store import digest, dump
+    from app.services.recap_video.speech_reviews import validate_binding
+    episode_id, _ = await reviewed_artifact(maker, tmp_path, monkeypatch)
+    approval = qualified(monkeypatch)
+    evidence = await el.validate_preflight(None, SimpleNamespace(episode_id=episode_id, evidence_json=""),
+        {"report": approval["metadata"]})
+    async with maker.begin() as db:
+        artifact = await db.get(ContentArtifact, "script")
+        payload = json.loads(artifact.payload_json)
+        payload["script"]["segments"][0]["text"] = "Nobody wanted this one."
+        artifact.payload_json, artifact.digest = dump(payload), digest(payload)
+        plan = await el.build_media_plan(db, artifact, evidence)
+        assert "Avery tied Blake. Nobody wanted this one." in plan[0]["input"]["paid"]["request"]["inputs"][0]["text"]
+        await validate_binding(db, SimpleNamespace(script_id="script"), plan[-1]["input"])
+
+
+@pytest.mark.asyncio
 async def test_api_reads_immutable_raw_speech_and_rejects_worker_success_boolean(maker, tmp_path, monkeypatch):
     import hashlib
     import uuid
@@ -88,6 +109,7 @@ async def test_api_reads_immutable_raw_speech_and_rejects_worker_success_boolean
     from app.services.generation.models import ContentArtifact
     from app.services.generation.store import digest, dump
     from app.services.recap_video.speech_reviews import bind_reviews
+    from app.services.recap_video.spoken_anchors import media_script
     from tests.test_recap_audio import transcript
     _, stage_id = await reviewed_artifact(maker, tmp_path, monkeypatch)
     monkeypatch.setenv("TRADE_GRADER_MEDIA_ASSET_ROOT", str(tmp_path / "objects"))
@@ -105,7 +127,7 @@ async def test_api_reads_immutable_raw_speech_and_rejects_worker_success_boolean
         payload = json.loads(artifact.payload_json)
         payload["script"]["segments"][0]["text"] = "Avery won by fourteen points."
         artifact.payload_json, artifact.digest = dump(payload), digest(payload)
-        stage.input_json = dump({"script": payload["script"], "script_digest": artifact.digest,
+        stage.input_json = dump({"script": media_script(payload), "script_digest": artifact.digest,
             "speech_review": await bind_reviews(db, artifact)})
         prior = await db.get(RecapStage, stage.predecessor_id)
         prior.result_json = json.dumps({"asset_ids": ["audio"]})

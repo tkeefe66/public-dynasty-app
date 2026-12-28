@@ -13,6 +13,7 @@ from app.services.generation.models import ArtifactHead, ContentArtifact, Genera
 from app.services.generation.recap_models import RecapEpisode, RecapSpeechReview
 from app.services.generation.store import Held, audit, digest, dump, lock_control
 from app.services.recap_video.audio import _tokens, script_segments, validate_alias_spellings
+from app.services.recap_video.spoken_anchors import media_script
 
 VERSION = "reviewed-spellings-v1"
 FIELDS = ("id", "series_id", "season", "entity_kind", "entity_id", "canonical_name", "canonical_token", "reusable",
@@ -44,7 +45,7 @@ async def context(db, artifact):
     for claim in payload["claims"].get("claims", []):
         for operand in claim.get("operands", []):
             add("player", operand.get("player_id"), operand.get("name"))
-    words = _tokens(" ".join(s["text"] for s in script_segments(payload["script"])))
+    words = _tokens(" ".join(s["text"] for s in script_segments(media_script(payload))))
     return episode, entities, words
 
 
@@ -123,7 +124,7 @@ async def validate_binding(db, stage, inputs):
     if not isinstance(binding, dict) or not isinstance(binding.get("rules"), list):
         raise Held("speech_review_binding_missing")
     expected = await bind_reviews(db, artifact, review_ids=[r.get("id") for r in binding["rules"]])
-    if (binding != expected or inputs["script"] != json.loads(artifact.payload_json)["script"]
+    if (binding != expected or inputs["script"] != media_script(json.loads(artifact.payload_json))
             or inputs.get("script_digest") != artifact.digest):
         raise Held("speech_review_binding_changed")
     return binding
