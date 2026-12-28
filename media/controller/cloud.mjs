@@ -1,5 +1,6 @@
 import { Sandbox, SandboxNotFoundError } from 'railway';
 import { readFile } from 'node:fs/promises';
+import { workerFiles } from './worker-files.mjs';
 
 export function cloudAdapter(config) {
   /** @type {import('railway').ConnectOptions} */
@@ -33,15 +34,19 @@ export function cloudAdapter(config) {
       const code = await readFile(new URL('./bootstrap.py', import.meta.url), 'utf8');
       // Constant bootstrap code in argv; secret values only flow through stdin.
       const quoted = "'" + code.replaceAll("'", "'\\''") + "'";
-      const handle = vm.exec('python3 -c ' + quoted, { stdin: true, timeoutSec: 60, maxOutputBytes: 1024 });
+      const handle = vm.exec('python3 -c ' + quoted, { stdin: true, timeoutSec: 180, maxOutputBytes: 1024 });
       const result = handle.result();
       // Attach a handler before writing, since transport setup may fail first.
       result.catch(() => {});
-      await handle.stdin.write(JSON.stringify({ image: config.image, env: config.workerEnv }));
+      await handle.stdin.write(JSON.stringify({ image: config.image, env: config.workerEnv,
+        files: await workerFiles() }));
       await handle.stdin.end();
       const outcome = await result;
       if (outcome.exitCode !== 0 || outcome.timedOut) throw Object.assign(new Error('Worker startup failed'),
         { code: 'WORKER_START_FAILED', exitCode: outcome.exitCode, timedOut: outcome.timedOut });
+      // Two fixed words from bootstrap.py; nothing else it prints is repeated.
+      const code_used = /^worker_code=(current|renderer_only)$/m.exec(outcome.stdout ?? '')?.[1];
+      if (code_used) console.log(JSON.stringify({ event: 'recap_worker_lifecycle', status: 'worker_code_' + code_used }));
     },
     async heartbeat(id) { await (await connect(id)).heartbeat(); },
     async drain(id) {

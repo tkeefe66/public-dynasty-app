@@ -117,3 +117,32 @@ async def test_recovered_audio_resumes_only_free_descendants_with_unknown_money_
         assert await workflow.claim_stage(db,'worker',{'narrate'},stamp()) is None
         speech=await workflow.claim_stage(db,'worker',{'speech_check'},stamp())
         assert speech and speech['allowed_assets']==[asset.id]
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_render_is_tried_again_twice_for_each_worker_version(maker,tmp_path,monkeypatch):
+    # Mutation: wait for a person, retry forever, touch the narrator, or ignore a fixed worker.
+    from tests.test_recap_workflow import seed_media
+    from app.services.generation.recap_models import RecapRecovery
+    from app.services.recap_video import corrections
+    _,target=await seed_media(maker,tmp_path,monkeypatch,'render')
+    async def stop():
+        async with maker.begin() as db:
+            row=await db.get(RecapStage,target)
+            row.state,row.reason,row.result_json='held','input_revision_required',dump({'report':{'issues':['process_timeout']}})
+    async def state():
+        await corrections.retry_stopped_media(maker)
+        async with maker() as db: return (await db.get(RecapStage,target)).state
+    async with maker() as db:
+        paid={r.id:(r.state,r.generation) for r in (await db.scalars(select(RecapStage).where(RecapStage.kind=='narrate'))).all()}
+    monkeypatch.setattr(corrections,'worker_code',lambda:'one')
+    seen=[]
+    for _ in range(3):
+        await stop(); seen.append(await state())
+    assert seen==['queued','queued','held']
+    monkeypatch.setattr(corrections,'worker_code',lambda:'two')
+    assert await state()=='queued'
+    async with maker() as db:
+        rows=(await db.scalars(select(RecapRecovery).where(RecapRecovery.stage_id==target))).all()
+        assert len(rows)==3 and all('process_timeout' in r.before_json for r in rows)
+        assert paid=={r.id:(r.state,r.generation) for r in (await db.scalars(select(RecapStage).where(RecapStage.kind=='narrate'))).all()}

@@ -888,5 +888,7 @@ async def advance_media(maker):
                     job.reason = exc.code
     from app.services.recap_video.listening import settle_held_speech
     await settle_held_speech(maker)
+    from app.services.recap_video.corrections import retry_stopped_media
+    await retry_stopped_media(maker)
     from app.services.recap_video.qualification import advance_qualified_publication
     await advance_qualified_publication(maker)

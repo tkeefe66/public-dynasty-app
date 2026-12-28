@@ -43,7 +43,10 @@ async function main() {
   const representatives=new Set([0,count-1,...e.scenes.flatMap(s=>[Math.min(count-1,Math.ceil(s.start*30)),Math.min(count-1,Math.ceil((s.start+.6)*30))])]);
   const snapshots=[],geometry=new Map();
   for(let frame=0;frame<count;frame++) {
-    const measured=await page.evaluate(t=>window.renderFrame(t),frame/30);
+    // Read the canvas itself. A page screenshot gives the same pixels but took
+    // about four times as long, and longer videos ran out of the 20 minutes.
+    const measured=await page.evaluate(t=>({...window.renderFrame(t),
+      image:document.getElementById('stage').toDataURL('image/png')}),frame/30);
     for(const issue of measured.issues) issues.add(issue);
     for(const row of measured.geometry) {
       const old=geometry.get(row.key);
@@ -53,7 +56,7 @@ async function main() {
     if(geometry.size>4096) fail('geometry_inventory_exceeded');
     if(issues.size) {fs.writeFileSync(path.join(out,'geometry-error.json'),JSON.stringify([...geometry.values()]));fail([...issues].join(','));}
     const file=path.join(frames,`${String(frame).padStart(7,'0')}.png`);
-    await page.screenshot({path:file,animations:'disabled'});
+    fs.writeFileSync(file,Buffer.from(measured.image.slice('data:image/png;base64,'.length),'base64'));
     if(representatives.has(frame)) {
       const name=`frame-${String(frame).padStart(7,'0')}.png`;
       fs.copyFileSync(file,path.join(out,name));snapshots.push({file:name,time:frame/30,sha256:sha(fs.readFileSync(file))});

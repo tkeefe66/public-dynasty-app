@@ -9,7 +9,8 @@ from media.controller import bootstrap
 
 def configure(monkeypatch, image='sha256:' + 'a' * 64):
     payload = {'image': image, 'env': {'MEDIA_API_URL': 'https://api.example.test',
-        'MEDIA_WORKER_TOKEN': 'synthetic-worker-token', 'ELEVENLABS_API_KEY': 'synthetic-provider-key'}}
+        'MEDIA_WORKER_TOKEN': 'synthetic-worker-token', 'ELEVENLABS_API_KEY': 'synthetic-provider-key'},
+        'files': {'media/worker.py': 'print(1)', 'media/render/render.cjs': '// new'}}
     monkeypatch.setattr(bootstrap.sys, 'stdin', io.StringIO(json.dumps(payload)))
     return payload
 
@@ -45,18 +46,48 @@ def test_bootstrap_refuses_conflicting_existing_image(monkeypatch):
     assert len(calls) == 1
 
 
-def test_new_worker_mounts_only_pinned_model_readonly_and_keeps_secrets_out_of_argv(monkeypatch, tmp_path):
+@pytest.mark.parametrize('loads,used,mounted', [
+    (True, 'current', ['media/render/render.cjs', 'media/worker.py']), (False, 'renderer_only', ['media/render/render.cjs'])])
+def test_new_worker_runs_the_current_code_and_keeps_secrets_out_of_argv(monkeypatch, tmp_path, loads, used, mounted):
+    # Mutation: start code the pinned image cannot load, or hand its check the keys.
     configure(monkeypatch)
+    monkeypatch.setattr(bootstrap, 'CODE', str(tmp_path/'code'))
     calls = []
     def run(args, **kwargs):
         calls.append(args)
-        return SimpleNamespace(returncode=1 if args[1]=='inspect' else 0, stdout='')
+        return SimpleNamespace(returncode=int(args[1]=='inspect' or '--rm' in args and not loads), stdout='')
     monkeypatch.setattr(bootstrap.subprocess, 'run', run)
     original_open = bootstrap.os.open
     monkeypatch.setattr(bootstrap.os, 'open', lambda path, flags, mode: original_open(tmp_path/'env', flags, mode))
-    bootstrap.main()
-    command = calls[-1]
-    assert command[command.index('--mount')+1] == 'type=bind,src=/opt/recap-model,dst=/opt/model,readonly'
-    assert 'synthetic-worker-token' not in ' '.join(command)
-    assert 'synthetic-provider-key' not in ' '.join(command)
+    assert bootstrap.main() == used
+    _, check, command = calls
+    assert '--env-file' not in check and check[check.index('--network')+1] == 'none'
+    mounts = [command[i+1] for i, arg in enumerate(command) if arg == '--mount']
+    assert mounts == ['type=bind,src=/opt/recap-model,dst=/opt/model,readonly',
+        *(f'type=bind,src={tmp_path}/code/{name},dst=/opt/recap/{name},readonly' for name in mounted)]
+    assert (tmp_path/'code/media/render/render.cjs').read_text() == '// new'
+    for args in (check, command):
+        assert 'synthetic-worker-token' not in ' '.join(args) and 'synthetic-provider-key' not in ' '.join(args)
     assert (tmp_path/'env').stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize('name', ['../etc/passwd', 'media/../x.py', '/media/x.py', 'media/node_modules/x.js'])
+def test_code_is_only_written_where_the_worker_keeps_it(monkeypatch, tmp_path, name):
+    monkeypatch.setattr(bootstrap, 'CODE', str(tmp_path/'code'))
+    with pytest.raises(ValueError, match='Unexpected worker file'):
+        bootstrap.lay_code({name: 'x'})
+    assert not (tmp_path/'code').exists()
+
+
+def test_the_controller_carries_every_file_the_worker_image_copies():
+    # Mutation: add worker code that a push to main silently leaves behind.
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2]
+    controller = (root/'media/controller/Dockerfile').read_text()
+    for line in (root/'media/Dockerfile').read_text().splitlines():
+        if line.startswith('COPY api/app/'):
+            assert line.split()[1] in controller
+    for file in (root/'media/render').iterdir():
+        if file.is_file():
+            assert f'media/render/{file.name}' in controller
+    assert 'COPY media/*.py worker/media/' in controller
