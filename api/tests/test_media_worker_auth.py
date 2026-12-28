@@ -52,6 +52,16 @@ async def test_streamed_upload_bounds_digest_and_foreign_assets(app, maker, tmp_
         asset_id = uploaded.json()["asset_id"]
         assert (await client.get("/api/internal/media/assets/" + asset_id, headers=headers)).content == b"test"
         assert (await client.get("/api/internal/media/assets/foreign", headers=headers)).status_code == 403
+        # Mutation: count an earlier try's files, or stop limiting one try's.
+        async def fill(generation, prefix, count):
+            async with maker.begin() as db:
+                db.add_all([RecapAsset(id=f"{prefix}{n}", stage_id=stage_id, generation=generation, digest="x", size=1,
+                    media_type="image/png", storage_key=f"{prefix}{n}") for n in range(count)])
+        await fill(leased["generation"] - 1, "earlier", 64)
+        assert (await client.post("/api/internal/media/assets", headers=headers, content=b"test")).status_code == 200
+        await fill(leased["generation"], "same", 62)
+        full = await client.post("/api/internal/media/assets", headers=headers, content=b"test")
+        assert full.status_code == 409 and "media_asset_limit_reached" in full.text
         assert (await client.post("/api/internal/media/assets", headers=headers, content=b"wrong")).status_code == 422
         async def oversized():
             yield b"a" * 6

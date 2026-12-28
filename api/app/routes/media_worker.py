@@ -328,7 +328,10 @@ async def upload(request: Request, worker=Depends(require_media_worker)):
             from app.services.recap_video.retention import require_registerable
             await require_registerable(db, key)
             row = await lease(db, body, worker)
-            count = await db.scalar(select(func.count()).select_from(RecapAsset).where(RecapAsset.stage_id == row.id))
+            # One try's files. Counting every earlier try refused a repeated check
+            # its last file; the number of tries is bounded where they are queued.
+            count = await db.scalar(select(func.count()).select_from(RecapAsset).where(
+                RecapAsset.stage_id == row.id, RecapAsset.generation == row.generation))
             if count >= 64:
                 raise Held("media_asset_limit_reached")
             asset = RecapAsset(stage_id=row.id, generation=row.generation,
