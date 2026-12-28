@@ -29,8 +29,8 @@ def require_media_measurements(report, episode, assets):
     try:
         m = report["measurements"]
         from media.geometry import geometry_issues
-        from media.audio_seams import seam_issues, RULES, decoded_length_issues
-        if (geometry_issues(report['render'].get('geometry'),episode) or m['seam_rules']!=RULES
+        from media.audio_seams import seam_issues, ACCEPTED_RULES, decoded_length_issues
+        if (geometry_issues(report['render'].get('geometry'),episode) or m['seam_rules'] not in ACCEPTED_RULES
                 or m['chunk_timing']!=episode['chunk_timing']
                 or decoded_length_issues(m['source_audio_frames'],m['decoded_audio_frames'],episode['chunk_timing'][-1]['end_frame'])
                 or seam_issues(m['source_seams'],episode['chunk_timing']) or seam_issues(m['encoded_seams'],episode['chunk_timing'])):

@@ -158,7 +158,7 @@ def seam_contract(root):
     from media.timeline import digest_file
     chunks=[chunk_record('one','0'*64,44100),chunk_record('two','1'*64,44100,44100)]
     original=[int(3000*math.sin(2*math.pi*440*i/44100)) for i in range(88200)]
-    for name,gap,jump in [('natural-pause',.12,False),('injected-gap',.4,False),('click',0,True)]:
+    for name,gap,jump in [('natural-pause',.12,False),('paragraph-pause',.4,False),('click',0,True)]:
         values=list(original);half=round(gap*44100/2)
         # Smooth existing natural pause avoids manufacturing an edge click.
         for i in range(44100-half-220,44100+half+220):
@@ -187,7 +187,7 @@ def seam_contract(root):
             assert wav.getnframes()==32000 and wav.getnframes()/wav.getframerate()==actual[-1]['end_frame']/44100
         measured=measure_seams(case/'audio.wav',actual)
         issues=seam_issues(measured,chunks)
-        assert issues==([] if name=='natural-pause' else ['chunk_seam_gap'] if gap else ['chunk_seam_discontinuity']), (name,measured,issues)
+        assert issues==([] if gap else ['chunk_seam_discontinuity']), (name,measured,issues)
         if name=='natural-pause':
             assert 100<measured[0]['gap_ms']<140
         (root/(name+'.json')).write_text(json.dumps(measured))

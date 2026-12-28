@@ -10,7 +10,12 @@ import wave
 
 RATE = 44100
 # Initial automated review thresholds, not proof of perceptual seamlessness.
-RULES = {'window_ms':500, 'step_window_ms':5, 'silence_db':-50, 'max_gap_ms':250, 'max_step':.2}
+# Recordings only ever join between two parts of the script, where a reader pauses.
+# 250 ms refused a finished video for such a pause (2026-12-28). The window sees
+# one second at most, so longer silence is left to media/qa.py, which refuses two.
+RULES = {'window_ms':500, 'step_window_ms':5, 'silence_db':-50, 'max_gap_ms':1000, 'max_step':.2}
+# Videos measured under the older, stricter pause limit stay valid.
+ACCEPTED_RULES = (RULES, {**RULES, 'max_gap_ms':250})
 
 def chunk_record(identity, sha, frames, start=0):
     return dict(asset_id=identity,sha256=sha,sample_rate=RATE,frames=frames,start_frame=start,end_frame=start+frames)

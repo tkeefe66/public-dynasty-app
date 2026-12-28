@@ -243,3 +243,20 @@ def test_actual_aac_short_tail_uses_source_window_and_rejects_truncation(tmp_pat
     bad=measure_bundle(tmp_path,episode)
     assert 'audio_ending_missing' in bad['issues']
     assert bad['measurements']['decoded_audio_frames']<88200
+
+
+@pytest.mark.parametrize('pause,click,issues', [(700, 0, []), (100, 0, []), (700, 20000, ['chunk_seam_discontinuity'])])
+def test_a_reader_pausing_between_parts_does_not_stop_a_video(tmp_path, pause, click, issues):
+    # Mutation: call a paragraph pause a fault, or stop noticing a click at the join.
+    import array
+    import wave
+    from media.audio_seams import RATE, chunk_record, measure_seams, seam_issues
+    quiet = RATE * pause // 2000
+    side = [3000, -3000] * (RATE // 2)
+    samples = array.array('h', side + [0]*quiet + [click] + [0]*(quiet - 1) + side)
+    with wave.open(str(tmp_path/'a.wav'), 'wb') as wav:
+        wav.setparams((1, 2, RATE, 0, 'NONE', ''))
+        wav.writeframes(samples.tobytes())
+    at = len(side) + quiet
+    chunks = [chunk_record('a', '0'*64, at), chunk_record('b', '1'*64, len(samples) - at, at)]
+    assert seam_issues(measure_seams(tmp_path/'a.wav', chunks), chunks) == issues
