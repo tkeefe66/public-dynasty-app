@@ -121,3 +121,52 @@ async def test_held_review_adopts_previous_generation_without_changing_original(
         from sqlalchemy import select
         proof=json.loads((await db.scalar(select(RecapRecovery).where(RecapRecovery.stage_id==stage.id))).before_json)
         assert proof['original_result']==result and proof['original_binding']==bound
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('heard,settled', [('Jackson won by fourteen points.', True), ('Jackson won by forty points.', False)])
+async def test_a_held_speech_check_is_settled_by_the_app(maker,monkeypatch,caplog,heard,settled):
+    # Mutation: leave it for an administrator, or record the app's match as a person listening.
+    import hashlib,json
+    from sqlalchemy import select
+    from app.services.recap_video import elevenlabs,listening,rendering,storage,workflow
+    from app.services.recap_video.speech_match import VERIFIER
+    from app.services.generation.recap_models import RecapStage,RecapAsset,RecapRecovery
+    from app.services.generation.store import dump
+    from app.services.recap_video.audio import MODEL_REVISION,MODEL_SHA256
+    script,_,_=fixture();raw={**transcript(heard),'model_revision':MODEL_REVISION,'model_sha256':MODEL_SHA256['model.bin']};payload=dump(raw).encode();sha=hashlib.sha256(payload).hexdigest()
+    async def noop(*args,**kwargs): pass
+    async def bound(*args): return {'aliases':{}}
+    monkeypatch.setattr(listening,'lock_control',noop)
+    monkeypatch.setattr(workflow,'_current',noop)
+    monkeypatch.setattr('app.services.recap_video.speech_reviews.validate_binding',bound)
+    monkeypatch.setattr(elevenlabs,'validate_binding',bound,raising=False)
+    objects={'raw':payload}
+    class Store:
+        def read_range(self,key,start,end): return objects[key][start:end+1]
+        def put_verified(self,key,data,checksum): objects[key]=data
+    monkeypatch.setattr(storage,'configured_store',Store)
+    monkeypatch.setattr(rendering,'configured_store',Store)
+    monkeypatch.setattr(elevenlabs,'configured_store',Store,raising=False)
+    async with maker.begin() as db:
+        narration=RecapStage(id='voice',episode_id='episode',revision=1,kind='narrate',script_id='script',operation_id='job',
+            input_json='{}',input_digest='voice',policy_digest='policy',state='succeeded',result_json=dump({'asset_ids':['audio']}))
+        stage=RecapStage(id='held',episode_id='episode',revision=2,kind='speech_check',script_id='script',operation_id='job',
+            input_json=dump({'script':script,'claims':{'owners':[{'id':'a','name':'Jaxon'}]},'speech_review':{'aliases':{}}}),
+            input_digest='input',policy_digest='policy',predecessor_id='voice',generation=2,state='held',reason='input_revision_required',
+            result_json=dump({'status':'input_failure','asset_ids':['raw'],'report':{'transcript_asset_id':'raw','audio_asset_ids':['audio'],'issues':[]}}))
+        db.add_all([narration,stage,
+            RecapAsset(id='audio',stage_id='voice',generation=1,digest='a',size=1,media_type='audio/mpeg',storage_key='audio'),
+            RecapAsset(id='raw',stage_id='held',generation=1,digest=sha,size=len(payload),media_type='application/json',storage_key='raw')])
+    await listening.settle_held_speech(maker)
+    await listening.settle_held_speech(maker)  # A second tick changes nothing.
+    async with maker() as db:
+        stage=await db.get(RecapStage,'held')
+        proofs=(await db.scalars(select(RecapRecovery))).all()
+        if settled:
+            assert stage.state=='succeeded' and [p.action for p in proofs]==[listening.AUTOMATIC]
+            assert json.loads(stage.evidence_json)['verifier_revision']==VERIFIER
+            assert (await listening.approved_review(db,stage))['edits'][0]['after']=='jaxon'
+        else:
+            assert (stage.state,stage.reason,proofs)==('held','speech_not_matched',[])
+            assert caplog.text.count('recap speech not settled')==1 and 'spoken_number_mismatch' in caplog.text

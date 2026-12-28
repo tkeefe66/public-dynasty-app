@@ -883,5 +883,7 @@ async def advance_media(maker):
                     log.warning("recap script waits for narration episode=%s reason=%s",
                         episode.episode_id[:12], exc.code)
                     job.reason = exc.code
+    from app.services.recap_video.listening import settle_held_speech
+    await settle_held_speech(maker)
     from app.services.recap_video.qualification import advance_qualified_publication
     await advance_qualified_publication(maker)

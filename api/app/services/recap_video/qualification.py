@@ -22,6 +22,7 @@ from app.services.generation.store import Held, audit, digest, dump, lock_contro
 
 log = logging.getLogger(__name__)
 _VERSIONS_NOTED = ''
+_PUBLICATION_NOTED: dict = {}
 
 
 async def require_admin_actor(db, actor_id):
@@ -352,10 +353,12 @@ async def record_standing_approval(db, episode_id, expected_revision, media_id):
     # still require an explicit finished-preview review.
     existing = await publication.authority_for_episode(db, episode)
     article = scope['article']
-    from app.services.recap_video.article_resume import first_video_resume_authorized
-    resumed = (status.get('audience') == 'members'
-               and await first_video_resume_authorized(db, episode, article))
-    if (article['revision'] != 1 and not resumed or existing and (existing.withdrawn or existing.hold or existing.media_id
+    if status.get('audience') == 'members':
+        # The owner asked for no sign-offs. `verified_media` has just proved this
+        # video was made from the recap members read now, a rewrite included.
+        if existing and (existing.withdrawn or existing.hold):
+            raise Held('recap_revision_review_required')
+    elif (article['revision'] != 1 or existing and (existing.withdrawn or existing.hold or existing.media_id
             or existing.article_revision != article['revision'] or existing.article_id != article['artifact_id']
             or existing.article_digest != article['digest'])):
         raise Held('recap_revision_review_required')
@@ -479,6 +482,9 @@ async def advance_qualified_publication(maker):
                 await select_publication(db,ident,expected_revision,media_id,proof)
                 (await db.get(RecapEpisode,ident)).lifecycle='published'
         except (Held,Conflict) as exc:
+            if _PUBLICATION_NOTED.get(ident) != str(exc):
+                _PUBLICATION_NOTED[ident] = str(exc)
+                log.warning('finished recap video waits episode=%s reason=%s', ident[:12], exc)
             async with maker.begin() as db:
                 await lock_control(db)
                 await attention(db,ident,'review',str(exc))

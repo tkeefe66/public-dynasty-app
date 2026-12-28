@@ -161,31 +161,26 @@ async def test_manual_first_episode_calibration_reader_needs_no_rollout_approval
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('proof', ['exact', 'missing', 'changed', 'public'])
-async def test_first_corrected_video_requires_exact_member_resume_authority(maker, tmp_path, monkeypatch, proof):
-    # Mutation: allow any revised article to publish automatically, or strand an explicitly resumed first video.
+@pytest.mark.parametrize('audience,state', [('members', 'rewritten'), ('members', 'withdrawn'), ('public', 'rewritten')])
+async def test_a_rewritten_recap_gets_its_video_without_a_sign_off(maker, tmp_path, monkeypatch, audience, state):
+    # Mutation: strand the video of every rewritten recap, or bring back one the owner took down.
+    from types import SimpleNamespace
     from app.services.recap_video import qualification as q, publication as p
-    from app.services.generation.recap_models import RecapEpisode
-    from app.services.generation.store import audit
     ident, mid = await qualified_series(maker, tmp_path, monkeypatch)
-    async def qualified(*args):
-        return dict(automatic=True, standing_id='standing', audience='public' if proof == 'public' else 'members')
+    async def qualified(*args): return dict(automatic=True, standing_id='standing', audience=audience)
     async def verified(*args): return {'id': 'new-video'}, 'script'
-    article = dict(artifact_id='corrected-article', digest='corrected-digest', revision=2)
-    async def scope(*args, **kwargs): return {'article': article}
+    async def scope(*args, **kwargs):
+        return {'article': dict(artifact_id='corrected-article', digest='corrected-digest', revision=2)}
     async def binding(*args, **kwargs): return {'verified': True}
+    async def existing(*args): return SimpleNamespace(withdrawn=state == 'withdrawn', hold='', media_id='old-video',
+        article_revision=1, article_id='old', article_digest='old')
     monkeypatch.setattr(q, 'qualification_status', qualified)
     monkeypatch.setattr(p, 'verified_media', verified)
     monkeypatch.setattr(p, 'current_scope', scope)
+    monkeypatch.setattr(p, 'authority_for_episode', existing)
     monkeypatch.setattr(q, 'target_publication_binding', binding)
     async with maker.begin() as db:
-        episode = await db.get(RecapEpisode, ident)
-        if proof != 'missing':
-            audit(db, 'owner', 'recap_video_corrected_article_resumed', ident, 'Reviewed corrected first video',
-                after=dict(article_id=article['artifact_id'], article_digest='other' if proof == 'changed' else article['digest'],
-                           facts_digest=episode.facts_digest))
-        await db.flush()
-        if proof == 'exact':
+        if audience == 'members' and state == 'rewritten':
             assert (await q.record_standing_approval(db, ident, 0, mid))['approval_id']
         else:
             with pytest.raises(Held, match='recap_revision_review_required'):
