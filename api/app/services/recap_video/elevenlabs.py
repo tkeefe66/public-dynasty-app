@@ -549,10 +549,8 @@ async def validate_speech(db, stage, result):
     from media.reviewed_speech import review_speech
     review = await approved_review(db,stage)
     report = review_speech(inputs["script"], raw, aliases=binding["aliases"], review=review)
-    revision = report["verifier_revision"]
-    if review:
-        from app.services.recap_video.listening import review_kind
-        revision = await review_kind(db, stage) or revision
+    from app.services.recap_video.listening import review_kind
+    revision = await review_kind(db, stage) or report["verifier_revision"]
     stage.evidence_json = dump({"verifier_revision": revision, "passed": report["passed"],
         "transcript_asset_id": identity, "transcript_digest": asset.digest, "audio_asset_ids": expected_audio,
         "speech_review": binding, "issues": report["issues"],

@@ -482,6 +482,8 @@ async def complete_stage(db, stage_id: str, generation: int, epoch: str, input_d
             _retry_free(row, now)
         else:
             row.state, row.reason = "held", "input_revision_required"
+            log.warning("recap video step stopped kind=%s stage=%s issues=%s", row.kind, row.id[:12],
+                str(result["report"].get("issues") or result["report"].get("reason"))[:300])
         row.generation += 1
     else:
         validator = RESULT_VALIDATORS.get(row.kind)
@@ -498,6 +500,7 @@ async def complete_stage(db, stage_id: str, generation: int, epoch: str, input_d
                 raise
             row.result_json,row.state,row.reason,row.lease_until=dump(result),'held',exc.code,0
             row.generation += 1
+            log.warning("recap video step stopped kind=%s stage=%s issues=%s", row.kind, row.id[:12], exc.code)
             from app.services.recap_video.corrections import attention
             await attention(db,row.episode_id,row.kind,exc.code)
             audit(db,row.worker_id,'media_validation_held',row.id,exc.code)

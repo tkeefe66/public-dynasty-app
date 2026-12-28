@@ -166,7 +166,11 @@ async def test_a_held_speech_check_is_settled_by_the_app(maker,monkeypatch,caplo
         if settled:
             assert stage.state=='succeeded' and [p.action for p in proofs]==[listening.AUTOMATIC]
             assert json.loads(stage.evidence_json)['verifier_revision']==VERIFIER
-            assert (await listening.approved_review(db,stage))['edits'][0]['after']=='jaxon'
+            assert await listening.approved_review(db,stage) is None
+            identity=json.loads(stage.result_json)['asset_ids'][0]
+            saved=json.loads(objects[(await db.get(RecapAsset,identity)).storage_key])
+            assert saved['text']=='Jaxon won by fourteen points.' and objects['raw']==payload
+            assert json.loads(proofs[0].before_json)['original_binding']['transcript'][0]=='raw'
         else:
-            assert (stage.state,stage.reason,proofs)==('held','speech_not_matched',[])
-            assert caplog.text.count('recap speech not settled')==1 and 'spoken_number_mismatch' in caplog.text
+            assert (stage.state,stage.reason,proofs)==('held',listening.NOT_SETTLED,[])
+            assert caplog.text.count('recap speech not settled')==1 and "script='14'" in caplog.text

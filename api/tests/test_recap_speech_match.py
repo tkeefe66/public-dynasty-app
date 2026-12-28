@@ -1,58 +1,86 @@
-"""A misheard name is settled by the app; a misheard fact never is."""
+"""A recording is judged by what was said, not by how the recognizer writes."""
 import pytest
 
-from app.services.recap_video.speech_match import Unmatched, automatic_review
+from app.services.recap_video.speech_match import Unmatched, confidence_review, settle, spoken
 from media.reviewed_speech import review_speech
 from tests.test_recap_audio import transcript
 
-NAMES = ("Jaxon Reid", "Kaylee", "Tomasz")
+NAMES = ("Jaxon Reid", "Kaylee", "Tomasz", "The Winn")
 
 
 def script(text):
     return {"segments": [{"id": "s", "text": text, "spoken_numbers": []}]}
 
 
-def settle(said, heard, *, low=False):
+def check(said, heard, *, low=False):
     raw = transcript(heard)
-    if low:
-        raw["words"][0]["probability"] = .3
-    review = automatic_review(script(said), raw, names=NAMES)
-    result = review_speech(script(said), raw, review=review)
-    assert result["passed"]
-    return review["edits"]
+    raw["segments"] = [{"text": heard, "start": 0, "end": raw["words"][-1]["end"] - .05,
+        "avg_logprob": -.9 if low else -.1, "no_speech_prob": .01}]
+    result, differences = settle(script(said), raw, names=NAMES)
+    review = confidence_review(script(said), result)
+    assert review_speech(script(said), result, review=review)["passed"] and (review is not None) == low
+    assert " ".join(w["word"].strip() for w in result["words"]) == said
+    times = [t for w in result["words"] for t in (w["start"], w["end"])]
+    assert times == sorted(times) and times[-1] <= raw["words"][-1]["end"] and times[-1] > 0
+    return differences
+
+
+@pytest.mark.parametrize("said,heard", [
+    ("Welcome to matchup 4.", "Welcome to match up for."),            # seen live 2026-12-28
+    ("A top two seed.", "A top-2 seed."),                             # seen live 2026-12-28
+    ("Seed number two.", "Seed number -2."),
+    ("He won by 0 point 4.", "He won by 0.4."),                       # seen live 2026-12-28
+    ("He won by zero point four.", "He won by .4."),
+    ("It ended one hundred one point five to ninety.", "It ended 101.5 to 90."),
+    ("They scored one thousand two hundred four point five.", "They scored 1,204.5."),
+    ("He finished third — again.", "He finished 3rd again."),
+    ("It was too late for two of them.", "It was to late 4 to of them."),
+])
+def test_the_same_words_written_another_way_are_the_same(said, heard):
+    # Mutation: compare spellings, which stopped all three first videos.
+    assert check(said, heard) == 0
 
 
 SAID = "Jaxon Reid beat Kaylee, one hundred one point five to ninety. The bench was the better team all day."
 
 
 @pytest.mark.parametrize("heard,count", [
-    ("Jackson Reed beat Kayleigh, 101.5 to 90. The bench was the better team all day.", 3),
-    ("Jack son Reid beat Kay Lee, 101.5 to 90. The bench was the better team all day.", 2),
-    ("Jaxon Reid beat Kaylee, 101.5 to 90. The bench was better team all day.", 1),
+    ("Jackson Reed beat Kayleigh, 101.5 to 90. The bench was the better team all day.", 2),
+    ("Jack son Reid beat Kay Lee, 101.5 to 90. The bench was the better team all day.", 1),
+    ("Jaxon Reid beat Kaylee, 101.5-90. The bench was better team all day.", 2),
     ("Jaxon Reid beat Kaylee, 101.5 to 90. And the bench was the better team all day.", 1),
 ])
 def test_another_spelling_of_a_name_or_a_small_word_is_settled(heard, count):
-    # Mutation: wait for an administrator to listen, as every video did on 2026-12-28.
-    assert len(settle(SAID, heard)) == count
+    # Mutation: wait for an administrator to listen.
+    assert check(SAID, heard, low=True) == count
 
 
-def test_the_right_words_heard_with_low_confidence_are_settled_without_a_change():
-    assert settle("Kaylee had a quiet week.", "Kaylee had a quiet week.", low=True) == []
+def test_an_owner_whose_name_sounds_like_a_result_is_settled():
+    assert check("Kaylee beat The Winn.", "Kaylee beat the win.") == 1
 
 
-@pytest.mark.parametrize("heard", [
-    "Jackson Reid beat Kaylee, 105.1 to 90. The bench was the better team all day.",
-    "Jackson Reid lost Kaylee, 101.5 to 90. The bench was the better team all day.",
-    "Jackson Reid beat Kaylee, 101.5 to 90. The bench was not the better team all day.",
-    "Tomasz Reid beat Kaylee, 101.5 to 90. The bench was the better team all day.",
-    "Jackson Reid beat Kaylee, 101.5 to 90.",
+@pytest.mark.parametrize("heard,reason", [
+    ("Jackson Reid beat Kaylee, 105.1 to 90. The bench was the better team all day.", "fact"),
+    ("Jackson Reid beat Kaylee, 101 to 90. The bench was the better team all day.", "fact"),
+    ("Jackson Reid lost Kaylee, 101.5 to 90. The bench was the better team all day.", "fact"),
+    ("Jackson Reid beat Kaylee, 101.5 to 90. The bench was not the better team all day.", "fact"),
+    ("Tomasz Reid beat Kaylee, 101.5 to 90. The bench was the better team all day.", "other_owner"),
+    ("Kaylee beat Jaxon Reid, 101.5 to 90. The bench was the better team all day.", "heard="),
+    ("Jackson Reid beat Kaylee, 101.5 to 90.", "missing_words"),
 ])
-def test_a_number_result_negation_owner_or_missing_sentence_is_never_settled(heard):
+def test_a_number_result_negation_owner_or_missing_sentence_is_never_settled(heard, reason):
     # Mutation: accept any difference and members hear a wrong score or winner.
-    with pytest.raises(Unmatched):
-        settle(SAID, heard)
+    with pytest.raises(Unmatched, match=reason):
+        check(SAID, heard)
 
 
-def test_a_bad_recording_is_not_settled_word_by_word():
+def test_a_bad_recording_is_not_settled_and_every_reason_is_named():
     with pytest.raises(Unmatched, match="too_different"):
-        settle("Kaylee had a quiet week with calm nerves.", "Kelly hid the choir weep wish come nerves.")
+        check("Kaylee had a quiet week with calm nerves.", "Kelly hid the choir weep wish come nerves.")
+    with pytest.raises(Unmatched, match="105.1.*'not'"):
+        check(SAID, "Jaxon Reid beat Kaylee, 105.1 to 90. The bench was not the better team all day.")
+
+
+@pytest.mark.parametrize("text,tokens", [("minus two", ["minus", "2"]), ("-2", ["-2"]), ("101 point 2. 5 players", ["101.2", "5", "players"])])
+def test_a_sign_and_a_sentence_end_are_kept(text, tokens):
+    assert spoken(text) == tokens
