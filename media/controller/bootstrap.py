@@ -1,4 +1,5 @@
 """Idempotent VM bootstrap; credentials arrive on stdin, never command arguments."""
+import hashlib
 import json
 import os
 import re
@@ -9,6 +10,18 @@ CODE = '/opt/recap-code'
 RENDERER = 'media/render/render.cjs'
 IMPORTS = ('import media.worker,media.adapters,media.qa,media.public_package,media.reviewed_speech,'
     'app.services.recap_video.audio,app.services.recap_video.elevenlabs')
+
+
+def drained():
+    """Ask the worker to stop between two steps; true once it has.
+
+    The same handshake cloud.mjs uses before it destroys the machine, so a
+    render in progress is finished first.
+    """
+    result = subprocess.run(['docker', 'exec', 'recap-worker', 'python3', '-c',
+        'from pathlib import Path; Path("/scratch/drain").touch(); print(Path("/scratch/drained").exists())'],
+        capture_output=True, text=True)
+    return result.returncode == 0 and result.stdout.strip() == 'True'
 
 
 def lay_code(files):
@@ -46,20 +59,27 @@ def main():
         raise ValueError('Unexpected worker credential')
     if any(not isinstance(v, str) or not v or '\n' in v or '\r' in v for v in environment.values()):
         raise ValueError('Invalid worker configuration')
+    code = hashlib.sha256(json.dumps(value['files'], sort_keys=True).encode()).hexdigest()
     existing = subprocess.run(['docker', 'inspect', 'recap-worker'], capture_output=True)
     if existing.returncode == 0:
         container = json.loads(existing.stdout)[0]
         if container['Image'] != image:
             raise ValueError('Existing worker image differs; stop VM before replacing')
+        current = (container['Config']['Labels'] or {}).get('recap.code') == code
         if not container['State']['Running']:
-            subprocess.run(['docker', 'start', 'recap-worker'], check=True, capture_output=True)
-        return None
+            if current:
+                subprocess.run(['docker', 'start', 'recap-worker'], check=True, capture_output=True)
+                return None
+        elif current or not drained():
+            return None
+        # A deploy changed the code while this machine was up: replace the worker.
+        subprocess.run(['docker', 'rm', '-f', 'recap-worker'], check=True, capture_output=True)
     mounts, used = choose_code(image, value['files'])
     path = '/opt/recap-worker.env'
     fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
     with os.fdopen(fd, 'w') as file:
         file.write(''.join(k + '=' + v + '\n' for k, v in environment.items()))
-    subprocess.run(['docker', 'run', '-d', '--name', 'recap-worker', '--restart', 'unless-stopped',
+    subprocess.run(['docker', 'run', '-d', '--name', 'recap-worker', '--label', 'recap.code=' + code, '--restart', 'unless-stopped',
         '--memory', '2g', '--memory-swap', '2g', '--cpus', '2', '--pids-limit', '512',
         '--mount', 'type=bind,src=/opt/recap-model,dst=/opt/model,readonly', *mounts,
         '--tmpfs', '/scratch:size=4g', '--cap-add', 'SYS_ADMIN',

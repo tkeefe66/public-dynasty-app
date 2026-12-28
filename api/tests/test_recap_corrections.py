@@ -136,10 +136,14 @@ async def test_a_stopped_render_is_tried_again_twice_for_each_worker_version(mak
     async with maker() as db:
         paid={r.id:(r.state,r.generation) for r in (await db.scalars(select(RecapStage).where(RecapStage.kind=='narrate'))).all()}
     monkeypatch.setattr(corrections,'worker_code',lambda:'one')
+    from app.services.generation.models import stamp
+    now=stamp(); clock=[now]
+    monkeypatch.setattr(corrections,'stamp',lambda:clock[0])
     seen=[]
-    for _ in range(3):
+    for later in (0,60,1000,3000):  # The second try waits until the worker has the new code.
+        clock[0]=now+later
         await stop(); seen.append(await state())
-    assert seen==['queued','queued','held']
+    assert seen==['queued','held','queued','held']
     monkeypatch.setattr(corrections,'worker_code',lambda:'two')
     assert await state()=='queued'
     async with maker() as db:

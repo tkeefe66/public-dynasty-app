@@ -18,6 +18,7 @@ from app.services.generation.store import Conflict, Held, audit, data, digest, d
 log = logging.getLogger(__name__)
 AUTOMATIC_RETRY = 'automatic_media_retry'
 MAX_RETRIES = 2
+RETRY_AFTER = 900  # Long enough for a running worker to be given the new code.
 
 
 async def attention(db, episode, state, reason):
@@ -99,7 +100,7 @@ def worker_code():
     """Names the code the media worker runs; a change makes a stopped step worth another try."""
     from media import timeline
     package = Path(timeline.__file__).parent
-    files = [*package.glob('*.py'), *package.glob('render/*.*'),
+    files = [*package.glob('*.py'), *package.glob('render/*.*'), package / 'controller' / 'bootstrap.py',
         *(Path(__file__).with_name(name) for name in ('audio.py', 'elevenlabs.py'))]
     return digest([[f.name, hashlib.sha256(f.read_bytes()).hexdigest()] for f in sorted(files)])[:16]
 
@@ -122,10 +123,11 @@ async def retry_stopped_media(maker):
             async with maker.begin() as db:
                 await lock_control(db)
                 row = await db.get(RecapStage, ident)
-                tried = await db.scalar(select(func.count()).select_from(RecapRecovery).where(
+                tried, last = (await db.execute(select(func.count(), func.max(RecapRecovery.created_at)).where(
                     RecapRecovery.stage_id == ident, RecapRecovery.action == AUTOMATIC_RETRY,
-                    RecapRecovery.reason == 'Worker code ' + worker_code()))
-                if row.state not in ('held', 'needs_attention') or tried >= MAX_RETRIES:
+                    RecapRecovery.reason == 'Worker code ' + worker_code()))).one()
+                if (row.state not in ('held', 'needs_attention') or tried >= MAX_RETRIES
+                        or tried and stamp() < last + RETRY_AFTER):
                     continue
                 await _current(db, row, now=stamp())
                 await _restart(db, row, action=AUTOMATIC_RETRY, actor_id='self-repair',

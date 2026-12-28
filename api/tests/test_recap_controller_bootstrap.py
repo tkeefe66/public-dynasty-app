@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 from types import SimpleNamespace
@@ -5,6 +6,10 @@ from types import SimpleNamespace
 import pytest
 
 from media.controller import bootstrap
+
+
+def digest(files):
+    return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
 
 
 def configure(monkeypatch, image='sha256:' + 'a' * 64):
@@ -20,7 +25,8 @@ def test_bootstrap_reconnects_without_rewriting_credentials_or_duplicate_contain
     calls = []
     def run(args, **kwargs):
         calls.append(args)
-        return SimpleNamespace(returncode=0, stdout=json.dumps([{'Image': payload['image'], 'State': {'Running': True}}]))
+        return SimpleNamespace(returncode=0, stdout=json.dumps([{'Image': payload['image'], 'State': {'Running': True},
+            'Config': {'Labels': {'recap.code': digest(payload['files'])}}}]))
     monkeypatch.setattr(bootstrap.subprocess, 'run', run)
     monkeypatch.setattr(bootstrap.os, 'open', lambda *a: pytest.fail('rewrote existing credentials'))
     bootstrap.main()
@@ -91,3 +97,20 @@ def test_the_controller_carries_every_file_the_worker_image_copies():
         if file.is_file():
             assert f'media/render/{file.name}' in controller
     assert 'COPY media/*.py worker/media/' in controller
+
+
+@pytest.mark.parametrize('running,finished,replaced', [(True, 'False', False), (True, 'True', True), (False, '', True)])
+def test_a_deploy_replaces_a_running_worker_only_between_two_steps(monkeypatch, tmp_path, running, finished, replaced):
+    # Mutation: keep refusing videos with old code, or stop a render halfway.
+    payload = configure(monkeypatch)
+    monkeypatch.setattr(bootstrap, 'CODE', str(tmp_path/'code'))
+    calls = []
+    def run(args, **kwargs):
+        calls.append(args[1])
+        old = json.dumps([{'Image': payload['image'], 'State': {'Running': running}, 'Config': {'Labels': None}}])
+        return SimpleNamespace(returncode=0, stdout=old if args[1] == 'inspect' else finished)
+    monkeypatch.setattr(bootstrap.subprocess, 'run', run)
+    original_open = bootstrap.os.open
+    monkeypatch.setattr(bootstrap.os, 'open', lambda path, flags, mode: original_open(tmp_path/'env', flags, mode))
+    assert bootstrap.main() == ('current' if replaced else None)
+    assert calls == ['inspect', *(['exec'] if running else []), *(['rm', 'run', 'run'] if replaced else [])]
