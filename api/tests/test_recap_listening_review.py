@@ -124,8 +124,9 @@ async def test_held_review_adopts_previous_generation_without_changing_original(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('waiting', ['input_revision_required', 'speech_not_settled'])  # The second: an older matcher refused it.
 @pytest.mark.parametrize('heard,settled', [('Jackson won by fourteen points.', True), ('Jackson won by forty points.', False)])
-async def test_a_held_speech_check_is_settled_by_the_app(maker,monkeypatch,caplog,heard,settled):
+async def test_a_held_speech_check_is_settled_by_the_app(maker,monkeypatch,caplog,heard,settled,waiting):
     # Mutation: leave it for an administrator, or record the app's match as a person listening.
     import hashlib,json
     from sqlalchemy import select
@@ -153,7 +154,7 @@ async def test_a_held_speech_check_is_settled_by_the_app(maker,monkeypatch,caplo
             input_json='{}',input_digest='voice',policy_digest='policy',state='succeeded',result_json=dump({'asset_ids':['audio']}))
         stage=RecapStage(id='held',episode_id='episode',revision=2,kind='speech_check',script_id='script',operation_id='job',
             input_json=dump({'script':script,'claims':{'owners':[{'id':'a','name':'Jaxon'}]},'speech_review':{'aliases':{}}}),
-            input_digest='input',policy_digest='policy',predecessor_id='voice',generation=2,state='held',reason='input_revision_required',
+            input_digest='input',policy_digest='policy',predecessor_id='voice',generation=2,state='held',reason=waiting,
             result_json=dump({'status':'input_failure','asset_ids':['raw'],'report':{'transcript_asset_id':'raw','audio_asset_ids':['audio'],'issues':[]}}))
         db.add_all([narration,stage,
             RecapAsset(id='audio',stage_id='voice',generation=1,digest='a',size=1,media_type='audio/mpeg',storage_key='audio'),

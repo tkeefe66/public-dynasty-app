@@ -4,17 +4,18 @@ import hashlib
 import json
 import logging
 import uuid
-from sqlalchemy import select
+from sqlalchemy import and_,or_,select
 from app.services.generation.models import stamp
 from app.services.generation.recap_models import RecapAsset,RecapRecovery,RecapStage
 from app.services.generation.store import Held,digest,dump,lock_control
 from app.services.recap_video.qualification import require_admin_actor
+from app.services.recap_video.speech_match import VERIFIER
 
 log=logging.getLogger(__name__)
 AUTOMATIC='automatic_speech_match'
-NOT_SETTLED='speech_not_settled'
-# The last one is what the first version of the matcher refused.
-WAITING=('input_revision_required','speech_verification_failed','speech_not_matched')
+# Named after the matcher, so a better one looks again at what an older one refused.
+NOT_SETTLED='speech_not_settled:'+VERIFIER
+WAITING=('input_revision_required','speech_verification_failed')
 
 
 async def binding(db,stage,*,allow_fenced=False):
@@ -94,7 +95,6 @@ async def approve_listening(db,*,stage_id,expected_binding_digest,review,actor_i
 
 async def review_kind(db,stage):
     """Never record the app's own match as a person having listened."""
-    from app.services.recap_video.speech_match import VERIFIER
     return VERIFIER if await db.scalar(select(RecapRecovery.id).where(RecapRecovery.stage_id==stage.id,
         RecapRecovery.action==AUTOMATIC).limit(1)) else None
 
@@ -144,7 +144,8 @@ async def settle_held_speech(maker):
     from app.services.recap_video.speech_match import Unmatched
     async with maker() as db:
         held=(await db.scalars(select(RecapStage.id).where(RecapStage.kind=='speech_check',
-            RecapStage.state=='held',RecapStage.reason.in_(WAITING)).order_by(RecapStage.created_at).limit(10))).all()
+            RecapStage.state=='held',or_(RecapStage.reason.in_(WAITING),and_(
+                RecapStage.reason.startswith('speech_not_'),RecapStage.reason!=NOT_SETTLED))).order_by(RecapStage.created_at).limit(10))).all()
     for ident in held:
         try:
             async with maker.begin() as db: await _settle(db,ident)
@@ -157,4 +158,4 @@ async def settle_held_speech(maker):
             async with maker.begin() as db:
                 await lock_control(db)
                 stage=await db.get(RecapStage,ident)
-                if stage.state=='held' and stage.reason in WAITING: stage.reason=NOT_SETTLED
+                if stage.state=='held': stage.reason=NOT_SETTLED

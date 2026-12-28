@@ -18,7 +18,7 @@ from difflib import SequenceMatcher
 
 from app.services.recap_video.audio import _tokens, script_segments, verify_speech, word_text
 
-VERIFIER = "automatic-speech-match-v2"
+VERIFIER = "automatic-speech-match-v3"
 MAX_DIFFERENT = .25  # of the words in the script; more than this is a bad recording
 MAX_ADDED = 2        # words dropped or added in one place
 FACTS = frozenset("""not no never none won win wins winning lost lose loses losing tied tie beat beats beating
@@ -98,9 +98,32 @@ def _units(words, *, signed=True):
     return total, units
 
 
+def _same_sound(old, new):
+    """'match up' is 'matchup', and '1.1' is 'one point... one'."""
+    old, new = _join_numbers(old), _join_numbers(new)
+    return "".join(SOUND.get(t, t) for t in old) == "".join(SOUND.get(t, t) for t in new)
+
+
+def _differences(heard, wanted):
+    """Exact words line up first; sound-alikes are only tried in what is left.
+
+    Trying both at once let the 'to' in 'ten to two' claim the heard '2'.
+    """
+    for kind, a1, a2, b1, b2 in SequenceMatcher(None, heard, wanted, autojunk=False).get_opcodes():
+        if kind != "replace" or _same_sound(heard[a1:a2], wanted[b1:b2]):
+            yield kind, a1, a2, b1, b2
+            continue
+        inner = SequenceMatcher(None, [SOUND.get(t, t) for t in heard[a1:a2]],
+            [SOUND.get(t, t) for t in wanted[b1:b2]], autojunk=False)
+        for part, c1, c2, d1, d2 in inner.get_opcodes():
+            yield part, a1 + c1, a1 + c2, b1 + d1, b1 + d2
+
+
 def _problem(old, new, owners):
     """Why this difference could change what a member learns, or nothing."""
     said = f"heard={' '.join(old)!r} script={' '.join(new)!r}"
+    if not old and len(new) <= MAX_ADDED and not set(new) & FACTS:
+        return ""  # Nothing else was heard in its place, so nothing false is said.
     names = bool(new) and all(t in owners for t in new)
     facts = [t for t in new if not t.isalpha() and "'" not in t or t in FACTS and t not in owners]
     facts += [t for t in old if any(c.isdigit() for c in t) or t in FACTS and not names]
@@ -145,17 +168,16 @@ def settle(script, raw, *, names=()):
         for index in range(first, last):
             heard_time[index] = (group[0][0], group[-1][1], min(g[2] for g in group))
     problems, different, differences = [], 0, 0
-    blocks = SequenceMatcher(None, [SOUND.get(t, t) for t in heard], [SOUND.get(t, t) for t in wanted],
-        autojunk=False).get_opcodes()
-    for kind, a1, a2, b1, b2 in blocks:
+    for kind, a1, a2, b1, b2 in _differences(heard, wanted):
         if kind == "equal":
             timing[b1:b2] = heard_time[a1:a2]
             continue
         old, new = heard[a1:a2], wanted[b1:b2]
-        if "".join(old) != "".join(new):  # "match up" and "matchup" are one word
+        if not _same_sound(old, new):
             problem = _problem(old, new, owners)
             if problem:
-                problems.append(problem)
+                problems.append(f"{problem} near={' '.join(wanted[max(0, b1 - 4):b2 + 4])!r}"
+                    f" heard_near={' '.join(heard[max(0, a1 - 4):a2 + 4])!r}")
             different += max(len(old), len(new))
             differences += 1
         if b1 == b2:

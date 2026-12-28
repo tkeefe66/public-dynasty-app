@@ -30,6 +30,8 @@ def check(said, heard, *, low=False):
     ("A top two seed.", "A top-2 seed."),                             # seen live 2026-12-28
     ("Seed number two.", "Seed number -2."),
     ("He won by 0 point 4.", "He won by 0.4."),                       # seen live 2026-12-28
+    ("He won by zero point... four.", "He won by 0.4."),              # seen live 2026-12-28
+    ("He lost by one point. One.", "He lost by 1.1."),
     ("He won by zero point four.", "He won by .4."),
     ("It ended one hundred one point five to ninety.", "It ended 101.5 to 90."),
     ("They scored one thousand two hundred four point five.", "They scored 1,204.5."),
@@ -53,6 +55,24 @@ SAID = "Jaxon Reid beat Kaylee, one hundred one point five to ninety. The bench 
 def test_another_spelling_of_a_name_or_a_small_word_is_settled(heard, count):
     # Mutation: wait for an administrator to listen.
     assert check(SAID, heard, low=True) == count
+
+
+@pytest.mark.parametrize("said,heard", [
+    ("He went ten to two and three to two.", "He went 10-2 and 3-2."),      # seen live 2026-12-28
+    ("Four of them cleared fifteen on Sunday.", "Four of them on Sunday."),  # seen live 2026-12-28
+])
+def test_words_the_recognizer_left_out_are_settled(said, heard):
+    # Mutation: let 'to' claim a heard '2', or call silence a wrong number.
+    assert check(said, heard) in (1, 2)
+
+
+@pytest.mark.parametrize("said,heard", [
+    ("Kaylee never lost on Sunday.", "Kaylee lost on Sunday."), ("Kaylee won on Sunday.", "Kaylee on Sunday."),
+    ("He had fifteen.", "He had fifty."),
+    ("He had one hundred fifteen today.", "He had 100 today."), ("He had some today.", "He had 15 some today.")])
+def test_what_would_change_the_meaning_is_not(said, heard):
+    with pytest.raises(Unmatched, match="near="):
+        check(said, heard)
 
 
 def test_an_owner_whose_name_sounds_like_a_result_is_settled():
