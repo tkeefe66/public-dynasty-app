@@ -33,13 +33,15 @@ def identifier(value):
 def sanitized_receipt(receipt):
     """Admission shape only; billing decoder runs after raw evidence commit."""
     fields = {"schema", "request_digest", "outcome", "status", "identity", "error", "audio_sha256", "audio_size",
-        "timing", "asset", "metering", "history_evidence"}
+        "timing", "asset", "metering", "history_evidence", "reason"}
     if (not isinstance(receipt, dict) or set(receipt) - fields or receipt.get("schema") != "elevenlabs-v1"
             or not re.fullmatch(r"[0-9a-f]{64}", receipt.get("request_digest", ""))
             or receipt.get("outcome") not in ("unknown", "rejected", "received", "recovered")
             or receipt.get("error") not in ("", "provider_outcome_unknown", "provider_rejected", "response_invalid")
             or type(receipt.get("status")) is not int or not 0 <= receipt["status"] <= 599):
         raise ValueError("Provider receipt envelope invalid")
+    if "reason" in receipt and not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", str(receipt["reason"])):
+        raise ValueError("Provider refusal reason invalid")
     identity = receipt.get("identity")
     if not isinstance(identity, dict) or set(identity) - {"request_id", "history_item_id"}:
         raise ValueError("Provider receipt identity invalid")
@@ -177,6 +179,21 @@ def alignment_evidence(body, request):
         "character_end_times_seconds": ends}), "character_count": len(chars), "duration_seconds": max(ends)}
 
 
+async def refusal_reason(response):
+    """The narrator's own code for a refusal, such as quota_exceeded. Never its free text."""
+    try:
+        body = bytearray()
+        async for chunk in response.aiter_bytes():
+            body.extend(chunk)
+            if len(body) > 16_384:
+                return ""
+        detail = json.loads(body).get("detail")
+        found = (detail.get("status") or detail.get("code") or detail.get("type")) if isinstance(detail, dict) else ""
+        return found if isinstance(found, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", found) else ""
+    except (httpx.HTTPError, ValueError, AttributeError):
+        return ""  # The refusal itself is already known.
+
+
 class ElevenLabsTransport:
     def __init__(self, api_key, persist_identity, persist_audio, *, transport=None):
         self.key, self.persist_identity, self.persist_audio = api_key, persist_identity, persist_audio
@@ -211,6 +228,9 @@ class ElevenLabsTransport:
                         await self.persist_identity(identity)
                     if response.status_code != 200:
                         receipt["outcome"], receipt["error"] = "rejected", "provider_rejected"
+                        reason = await refusal_reason(response)
+                        if reason:
+                            receipt["reason"] = reason
                         return receipt
                     body = bytearray()
                     async for chunk in response.aiter_bytes():

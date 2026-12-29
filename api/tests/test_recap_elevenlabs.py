@@ -230,3 +230,18 @@ async def test_receipt_credit_limit_is_a_ceiling(credits):
         assert settle_receipt(REQUEST, RATE, receipt) == ('received', 70, '')
     else:
         assert settle_receipt(REQUEST, RATE, receipt) == ('unknown', None, 'provider_outcome_unknown')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body,reason", [({"detail": {"status": "quota_exceeded", "message": "You have 12 credits"}}, "quota_exceeded"),
+    ({"detail": {"status": "Secret text, not a code"}}, None), ({"detail": "plain"}, None), (["x"], None), (None, None)])
+async def test_a_refusal_keeps_the_narrators_code_and_none_of_its_text(body, reason):
+    # Mutation: drop why it refused, or save free text from the provider.
+    from app.services.recap_video.elevenlabs import sanitized_receipt
+    def http(request):
+        return httpx.Response(401, json=body) if body is not None else httpx.Response(401, content=b"<html>")
+    receipt = await transport(http, []).send({"request": REQUEST, "rate_snapshot": RATE, "max_microusd": 70})
+    assert (receipt["outcome"], receipt["status"], receipt.get("reason")) == ("rejected", 401, reason)
+    assert "credits" not in json.dumps(receipt)
+    sanitized_receipt(receipt)
+    assert settle_receipt(REQUEST, RATE, receipt) == ("rejected", None, "provider_rejected")

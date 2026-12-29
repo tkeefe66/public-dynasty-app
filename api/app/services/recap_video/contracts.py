@@ -128,10 +128,7 @@ async def bind_delivered_article(db, episode):
     from app.services.recap_video.text_authority import reviewed_article
     if episode.article_digest:
         return False
-    try:
-        artifact, _, _ = await reviewed_article(db, episode)
-    except Held:
-        return False
+    artifact, _, _ = await reviewed_article(db, episode)  # Its own reason says why a week has no video.
     if not await _article_facts_current(db, episode, artifact):
         raise Held("recap_article_facts_changed")
     episode.article_digest = artifact.digest

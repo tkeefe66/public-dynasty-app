@@ -497,3 +497,67 @@ async def test_a_step_refused_at_pickup_continues_when_the_reason_passes(maker, 
     async with maker.begin() as db:
         await work.requeue_passed(db, now + 200)
     await held("restore_reapproval_required")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("receipt,again", [({"status": 401, "reason": "quota_exceeded"}, True),
+    ({"status": 503}, False), ({"status": 422, "metering": {"credits": "5"}}, False)])
+async def test_a_refused_narration_piece_is_sent_again_later_and_costs_nothing(
+        maker, tmp_path, monkeypatch, caplog, receipt, again):
+    # Mutation: a refusal ends the video for good (week 3, 2026-12-29), or an
+    # answer that may have cost money is sent a second time.
+    from app.services.generation.recap_budget import _obligations
+    _, target = await seed_media(maker, tmp_path, monkeypatch, "narrate")
+    monkeypatch.setattr(work, "RECEIPT_SETTLERS", {"elevenlabs": lambda req, rate, r: ("rejected", None, "provider_rejected")
+        if r["status"] != 200 else ("received", 17, "")})
+    now, sent = stamp(), []
+    async with maker.begin() as db:
+        leased = await work.claim_stage(db, "narrator", {"narrate"}, now)
+        sent.append(await work.authorize_dispatch(db, **fence(leased), worker_id="narrator", now=now))
+        await work.record_receipt(db, sent[0]["attempt_id"], receipt, worker_id="narrator")
+        await work.complete_stage(db, **fence(leased), result={"status": "input_failure", "asset_ids": [],
+            "report": {"reason": "provider_rejected"}})
+    assert f"status={receipt['status']} reason={receipt.get('reason', '')}" in caplog.text
+    async with maker.begin() as db:
+        await work.retry_refused(db, now + 3000)
+        assert (await db.get(RecapStage, target)).state == "held"
+    async with maker.begin() as db:
+        await work.retry_refused(db, now + 3700)
+        assert ((await db.get(RecapStage, target)).state == "queued") is again
+    if not again:
+        return
+    monkeypatch.setattr("app.services.generation.provider_control.AUTH_RETRY", 0)
+    async with maker.begin() as db:
+        leased = await work.claim_stage(db, "narrator", {"narrate"}, now + 3700)
+        sent.append(await work.authorize_dispatch(db, **fence(leased), worker_id="narrator", now=now + 3700))
+        assert sent[0]["request"] == sent[1]["request"] and sent[0]["attempt_id"] != sent[1]["attempt_id"]
+        await work.record_receipt(db, sent[1]["attempt_id"], {"status": 200}, worker_id="narrator")
+        await work.complete_stage(db, **fence(leased), result=result(leased))
+    async with maker() as db:
+        assert (await db.get(RecapStage, target)).state == "succeeded"
+        first = await db.get(RecapProviderAttempt, sent[0]["attempt_id"])
+        assert (first.state, first.cost_microusd, first.stage_id) == ("rejected", 0, target + ":refused:1")
+        assert sum(r["known"] for r in await _obligations(db) if r["attempt_id"]) == 17
+
+
+@pytest.mark.asyncio
+async def test_a_piece_refused_over_and_over_waits_longer_each_time(maker, tmp_path, monkeypatch):
+    # Mutation: ask every hour for as long as the narrator refuses.
+    _, target = await seed_media(maker, tmp_path, monkeypatch, "narrate")
+    now = stamp()
+    async with maker.begin() as db:
+        row = await db.get(RecapStage, target)
+        for index in range(1, 7):
+            db.add(RecapProviderAttempt(stage_id=f"{target}:refused:{index}", episode_id=row.episode_id,
+                operation_id=row.operation_id, series_id="series", provider="elevenlabs", account_key="synthetic",
+                worker_id="narrator", epoch=row.epoch, authority_digest="x", generation=0, state="rejected",
+                request_digest="x", request_json="{}", pricing_json="{}", cost_microusd=0))
+        db.add(RecapProviderAttempt(stage_id=target, episode_id=row.episode_id, operation_id=row.operation_id,
+            series_id="series", provider="elevenlabs", account_key="synthetic", worker_id="narrator", epoch=row.epoch,
+            authority_digest="x", generation=0, state="rejected", request_digest="x", request_json="{}",
+            pricing_json="{}", receipt_json=dump({"status": 401}), settled_at=now))
+        row.state, row.reason = "held", "input_revision_required"
+    for later, state in ((86399, "held"), (86400, "queued")):
+        async with maker.begin() as db:
+            await work.retry_refused(db, now + later)
+            assert (await db.get(RecapStage, target)).state == state

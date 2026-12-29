@@ -26,6 +26,7 @@ BACKOFF = (60, 300, 900)
 BUSY = ("concurrency_busy", "series_concurrency_busy")
 BUSY_RETRY = 45      # A script request lasts about a minute.
 UNSENT_RETRY = 3600
+REFUSED_RETRY = (3600, 3 * 3600, 12 * 3600, 86400)  # The last repeats, so a topped-up account just works.
 UNSENT_HELD = "paid_checkpoint_reconciliation_required"
 # Held for something only a new script, a restore decision or its own repair ends.
 NOT_PASSING = (UNSENT_HELD, "restore_reapproval_required", "recap_facts_changed", "input_revision_required")
@@ -435,6 +436,37 @@ async def requeue_unsent(db, now):
         log.info("recap narration piece asked for again stage=%s", row.id[:12])
 
 
+async def retry_refused(db, now):
+    """Ask again for a piece the narrator refused. A refusal costs nothing.
+
+    The refused request stays on record under its own name, its money is
+    reserved again, and the same words are sent later. Only an answer that says
+    the request was wrong or not allowed (4xx) with no charge counts; a lost or
+    unclear answer is never sent twice.
+    """
+    from app.services.generation.recap_budget import reopen_allocation
+    rows = (await db.execute(select(RecapStage, RecapProviderAttempt).join(RecapProviderAttempt,
+        RecapProviderAttempt.stage_id == RecapStage.id).where(RecapStage.kind == "narrate",
+        RecapStage.state == "held", RecapStage.reason == "input_revision_required",
+        RecapProviderAttempt.state == "rejected", RecapProviderAttempt.settled_at > 0)
+        .order_by(RecapProviderAttempt.settled_at).limit(10))).all()
+    for row, attempt in rows:
+        receipt = json.loads(attempt.receipt_json or "{}")
+        if (not 400 <= int(receipt.get("status") or 0) < 500 or receipt.get("metering") or receipt.get("asset")
+                or attempt.recovery_receipt_json or attempt.cost_microusd):
+            continue
+        tries = await db.scalar(select(func.count()).select_from(RecapProviderAttempt).where(
+            RecapProviderAttempt.stage_id.like(row.id + ":refused:%")))
+        if now < attempt.settled_at + REFUSED_RETRY[min(tries, len(REFUSED_RETRY) - 1)]:
+            continue
+        attempt.stage_id, attempt.cost_microusd = f"{row.id}:refused:{tries + 1}", 0
+        await reopen_allocation(db, attempt.id)
+        row.state, row.reason, row.result_json, row.next_attempt_at = "queued", "narration_refused", "", now
+        log.info("recap narration piece asked for again stage=%s refused_status=%s refused_reason=%s refusals=%s",
+            row.id[:12], receipt["status"], receipt.get("reason", ""), tries + 1)
+        await db.flush()
+
+
 async def requeue_passed(db, now):
     """A step refused as it was picked up is looked at again once a minute.
 
@@ -835,6 +867,9 @@ async def settle_receipt(db, attempt_id, *, worker_id):
         attempt.recovery_settled_at = stamp()
     attempt.cost_microusd, attempt.state, attempt.error_code = amount, state, error
     receipt = next(reversed(receipts.values()))
+    if state == "rejected":
+        log.warning("narration refused by provider=%s status=%s reason=%s attempt=%s", attempt.provider,
+            receipt.get("status"), receipt.get("reason", ""), attempt.id[:12])
     from app.services.generation.provider_control import record_failure
     await record_failure(db, attempt.provider, attempt.account_key, receipt.get("status"), stamp())
     allocation = await db.scalar(select(RecapBudgetAllocation).where(RecapBudgetAllocation.attempt_id == attempt.id))
@@ -906,6 +941,7 @@ async def advance_media(maker):
         from app.services.recap_video import video_scope
         await video_scope.apply(db)
         await requeue_unsent(db, stamp())
+        await retry_refused(db, stamp())
         await requeue_passed(db, stamp())
         # Leagues without videos are left out before the limit: their weeks once
         # filled it, and the video league's older weeks never got their check.
