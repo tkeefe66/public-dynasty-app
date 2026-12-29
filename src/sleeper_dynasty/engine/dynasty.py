@@ -238,9 +238,13 @@ def analyze_draft_capital(
 
         picks_by_season[season] = season_picks
 
-        # Track by round within season.
+        # Track acquired picks by round. A pick that came back to its original
+        # owner is one of the "own picks" counted below, not a second pick.
         for pick in season_traded:
-            if pick.current_owner_id == roster_id:
+            if (
+                pick.current_owner_id == roster_id
+                and pick.original_owner_id != roster_id
+            ):
                 key = (season, pick.round)
                 picks_by_season_round[key] = (
                     picks_by_season_round.get(key, 0) + 1
