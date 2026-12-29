@@ -237,6 +237,14 @@ async def test_relevant_cached_metadata_bound_unrelated_players_ignored(maker, t
     (tmp_path / "scoring" / "players.json").write_text(dump(players))
     async with maker.begin() as db:
         await require_script_inputs(db, "series", "synthetic", saved)
+    # Mutation: a day-old or missing player file refuses every video in progress until the next download.
+    import os
+    os.utime(tmp_path / "scoring" / "players.json", (1, 1))
+    async with maker.begin() as db:
+        await require_script_inputs(db, "series", "synthetic", saved)
+    (tmp_path / "scoring" / "players.json").unlink()
+    async with maker.begin() as db:
+        await require_script_inputs(db, "series", "synthetic", saved)
     players["p1"]["fantasy_positions"] = ["WR"]
     (tmp_path / "scoring" / "players.json").write_text(dump(players))
     async with maker.begin() as db:

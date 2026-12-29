@@ -26,6 +26,8 @@ BUSY = ("concurrency_busy", "series_concurrency_busy")
 BUSY_RETRY = 45      # A script request lasts about a minute.
 UNSENT_RETRY = 3600
 UNSENT_HELD = "paid_checkpoint_reconciliation_required"
+# Held for something only a new script, a restore decision or its own repair ends.
+NOT_PASSING = (UNSENT_HELD, "restore_reapproval_required", "recap_facts_changed", "input_revision_required")
 PREFLIGHT_MAX_AGE = 3600
 PREFLIGHT_MAX_WAIT = 86400
 # API integration seams, deliberately unconfigured. Each is a concrete adapter,
@@ -405,6 +407,30 @@ async def requeue_unsent(db, now):
     for row in rows:
         _ask_again(row, now, "narration_not_sent", 0)
         log.info("recap narration piece asked for again stage=%s", row.id[:12])
+
+
+async def requeue_passed(db, now):
+    """A step refused as it was picked up is looked at again once a minute.
+
+    The same checks decide, so nothing is waived. The current reason is kept,
+    because an expired free check is only renewed for a step that names it.
+    """
+    sent = select(RecapProviderAttempt.id).where(RecapProviderAttempt.stage_id == RecapStage.id).exists()
+    rows = (await db.scalars(select(RecapStage).where(RecapStage.state == "held", RecapStage.kind != "preflight",
+        RecapStage.result_json == "", RecapStage.reason.not_in(NOT_PASSING), RecapStage.next_attempt_at <= now, ~sent)
+        .order_by(RecapStage.next_attempt_at, RecapStage.created_at).limit(10))).all()
+    for row in rows:
+        try:
+            async with db.begin_nested():
+                await _current(db, row, now=now)
+        except Held as exc:
+            if row.reason != exc.code:
+                log.info("recap video step waits kind=%s stage=%s reason=%s was=%s", row.kind, row.id[:12],
+                    exc.code, row.reason)
+            row.reason, row.next_attempt_at = exc.code, now + 60
+            continue
+        log.info("recap video step continues kind=%s stage=%s was=%s", row.kind, row.id[:12], row.reason)
+        row.state, row.reason, row.next_attempt_at = "queued", "", now
 
 
 def _retry_free(row, now):
@@ -854,6 +880,7 @@ async def advance_media(maker):
         from app.services.recap_video import video_scope
         await video_scope.apply(db)
         await requeue_unsent(db, stamp())
+        await requeue_passed(db, stamp())
         episodes = (await db.scalars(select(RecapEpisode).where(RecapEpisode.lifecycle.in_(("ready", "waiting_for_article",
             "scripting", "narration", "speech_check", "rendering", "media_check", "review")),
             RecapEpisode.hold == "", RecapEpisode.admitted_at > 0).order_by(RecapEpisode.observed_at.desc()).limit(50))).all()

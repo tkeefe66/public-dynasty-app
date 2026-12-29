@@ -465,3 +465,35 @@ async def test_a_narration_piece_that_was_never_sent_is_asked_for_again(maker, t
     async with maker.begin() as db:
         await work.requeue_unsent(db, now)
         assert (await db.get(RecapStage, target)).state == "held"
+
+
+@pytest.mark.asyncio
+async def test_a_step_refused_at_pickup_continues_when_the_reason_passes(maker, tmp_path, monkeypatch):
+    # Mutation: hold for good, continue while still refused, or restart a step only a restore decision frees.
+    _, target = await seed_media(maker, tmp_path, monkeypatch)
+    now, current, codes = stamp(), work._current, ["recap_player_evidence_changed", "media_qualification_expired"]
+    async def refuse(db, row, *, now):
+        raise Held(codes[0])
+    monkeypatch.setattr(work, "_current", refuse)
+    async def held(reason):
+        async with maker() as db:
+            row = await db.get(RecapStage, target)
+            assert (row.state, row.reason) == ("held", reason)
+    async with maker.begin() as db:
+        assert await work.claim_stage(db, "renderer", {"render"}, now) is None
+    await held(codes.pop(0))
+    async with maker.begin() as db:
+        await work.requeue_passed(db, now)
+    await held("media_qualification_expired")
+    monkeypatch.setattr(work, "_current", current)
+    async with maker.begin() as db:
+        await work.requeue_passed(db, now + 59)
+    await held("media_qualification_expired")
+    async with maker.begin() as db:
+        await work.requeue_passed(db, now + 60)
+        assert (await work.claim_stage(db, "renderer", {"render"}, now + 60))["stage_id"] == target
+        row = await db.get(RecapStage, target)
+        row.state, row.reason, row.next_attempt_at = "held", "restore_reapproval_required", 0
+    async with maker.begin() as db:
+        await work.requeue_passed(db, now + 200)
+    await held("restore_reapproval_required")

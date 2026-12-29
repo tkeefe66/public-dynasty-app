@@ -65,7 +65,9 @@ def player_evidence(snapshot, cache_dir):
     from app.services.generation.store import digest
     # Same cache populated by the free scoring source collector and recap
     # collection. The root players.json path has no production writer.
-    raw = FileCache(cache_dir / "scoring").read("players.json")
+    # Any age: names do not expire. Read as missing after a day, it stopped every
+    # video in progress each time until the next daily download.
+    raw = FileCache(cache_dir / "scoring").read("players.json", max_age_seconds=float("inf"))
     if not isinstance(raw, dict):
         return {"available": False}
     ids = {p for rows in snapshot.get("scores", {}).values() for row in rows for p in row.get("players", []) if p != "0"}
@@ -261,7 +263,8 @@ async def require_script_inputs(db, series_id, league_id, payload, *, cache_dir=
     if article != payload.get("published_article"):
         raise Held("recap_article_changed")
     metadata = payload.get("player_evidence", {"available": False})
-    if metadata.get("available") and metadata != player_evidence(payload["source_snapshot"], cache_dir or get_settings().cache_dir):
+    today = player_evidence(payload["source_snapshot"], cache_dir or get_settings().cache_dir) if metadata.get("available") else {}
+    if today.get("available") and metadata != today:  # A missing file changes nothing.
         raise Held("recap_player_evidence_changed")
     expected = compile_claims({**payload["source_snapshot"], "player_metadata": metadata})
     if (any(c["kind"] in ("substitution", "optimal") for c in expected["claims"])
