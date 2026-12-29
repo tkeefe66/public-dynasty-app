@@ -10,7 +10,8 @@ import pytest
 from sqlalchemy import func, select
 
 from app.services.generation.commands import REWRITE
-from app.services.generation.models import (ContentArtifact, GenerationCandidate, GenerationOperation, GenerationPolicy)
+from app.services.generation.models import (ContentArtifact, GenerationCandidate, GenerationOperation, GenerationPolicy,
+    LeagueSeries)
 from app.services.generation.recap_models import RecapAttention, RecapEpisode, RecapStage
 from app.services.generation.store import digest, dump
 from app.services.recap_video import qualification as q, workflow as w
@@ -254,3 +255,23 @@ async def test_an_article_from_other_facts_is_refused_without_writing_every_pass
     assert caplog.text.count("state=needs_attention reason=recap_article_facts_changed") == 1
     async with maker() as db:
         assert (await db.get(RecapEpisode, ident)).article_digest == ""
+
+
+@pytest.mark.asyncio
+async def test_weeks_of_leagues_without_videos_do_not_crowd_out_the_video_league(maker, tmp_path, monkeypatch):
+    # Mutation: take the 50 newest weeks of every league first; seen live 2026-12-29.
+    ident, clock = await ready_episode(maker, tmp_path, monkeypatch)
+    async with maker.begin() as db:
+        db.add(LeagueSeries(id="other", name="Other", profile="dynasty", lifecycle="active"))
+        db.add(GenerationPolicy(scope="series:other", revision=1,
+            value_json=json.dumps({"features": {"recap_video": {"mode": "disabled"}}})))
+        for week in range(60):
+            db.add(RecapEpisode(episode_id=f"other-{week}", series_id="other", season=2026, period_id=f"w{week}",
+                league_id="elsewhere", week=week, nfl_weeks_json="[]", lifecycle="ready",
+                admitted_at=1, observed_at=clock.now + 1000 + week))
+        db.add(RecapAttention(key=digest(["other-1", "media_preparation"]), episode_id="other-1",
+            state="needs_attention", reason="media_qualification_expired"))
+    await w.advance_media(maker)
+    assert [row.episode_id for row in await preflights(maker)] == [ident]
+    async with maker() as db:
+        assert (await db.get(RecapAttention, digest(["other-1", "media_preparation"]))).state == "resolved"

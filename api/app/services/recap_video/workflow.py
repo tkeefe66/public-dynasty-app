@@ -881,16 +881,26 @@ async def advance_media(maker):
         await video_scope.apply(db)
         await requeue_unsent(db, stamp())
         await requeue_passed(db, stamp())
-        episodes = (await db.scalars(select(RecapEpisode).where(RecapEpisode.lifecycle.in_(("ready", "waiting_for_article",
+        # Leagues without videos are left out before the limit: their weeks once
+        # filled it, and the video league's older weeks never got their check.
+        wanted = []
+        for series_id in (await db.scalars(select(RecapEpisode.series_id).distinct())).all():
+            if (await resolve_policy(db, series_id))['policy']['features']['recap_video']['mode'] != 'disabled':
+                wanted.append(series_id)
+        from app.services.generation.recap_models import RecapAttention
+        for episode_id in (await db.scalars(select(RecapAttention.episode_id).join(RecapEpisode,
+                RecapEpisode.episode_id == RecapAttention.episode_id).where(RecapEpisode.series_id.not_in(wanted),
+                RecapAttention.state == 'needs_attention').distinct())).all():
+            # No video is wanted for this league: nothing for anyone to look at.
+            await preparation_attention(db, episode_id)
+        episodes = (await db.scalars(select(RecapEpisode).where(RecapEpisode.series_id.in_(wanted),
+            RecapEpisode.lifecycle.in_(("ready", "waiting_for_article",
             "scripting", "narration", "speech_check", "rendering", "media_check", "review")),
-            RecapEpisode.hold == "", RecapEpisode.admitted_at > 0).order_by(RecapEpisode.observed_at.desc()).limit(50))).all()
+            RecapEpisode.hold == "", RecapEpisode.admitted_at > 0).order_by(
+            RecapEpisode.lifecycle.in_(("ready", "waiting_for_article")),  # Work in progress first.
+            RecapEpisode.observed_at.desc()).limit(50))).all()
         for episode in episodes:
             episode_id = episode.episode_id
-            if (await resolve_policy(db, episode.series_id))['policy']['features']['recap_video']['mode'] == 'disabled':
-                # No video is wanted for this league: nothing to prepare and
-                # nothing for anyone to look at.
-                await preparation_attention(db, episode_id)
-                continue
             try:
                 async with db.begin_nested():
                     use = await preflight_use(db, episode)
