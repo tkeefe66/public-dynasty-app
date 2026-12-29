@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import func, select
 
+from app.services.generation import planner
 from app.services.generation.commands import REWRITE
 from app.services.generation.models import (ContentArtifact, GenerationCandidate, GenerationOperation, GenerationPolicy,
     LeagueSeries)
@@ -37,6 +38,7 @@ async def ready_episode(maker, tmp_path, monkeypatch):
     monkeypatch.setattr(q, "calibration", calibration)
     clock = SimpleNamespace(now=w.stamp())
     monkeypatch.setattr(w, "stamp", lambda: clock.now)
+    monkeypatch.setattr(planner, "stamp", lambda: clock.now)
     async with maker.begin() as db:
         policy = await db.get(GenerationPolicy, "app")
         value = json.loads(policy.value_json)
@@ -275,3 +277,39 @@ async def test_weeks_of_leagues_without_videos_do_not_crowd_out_the_video_league
     assert [row.episode_id for row in await preflights(maker)] == [ident]
     async with maker() as db:
         assert (await db.get(RecapAttention, digest(["other-1", "media_preparation"]))).state == "resolved"
+
+
+async def spent_unseen(maker, ident, clock, count=6):
+    """Finished checks that ran out before the app reached this week."""
+    for _ in range(count):
+        await w.advance_media(maker)
+        async with maker.begin() as db:
+            for row in (await db.scalars(select(RecapStage).where(RecapStage.state == "queued"))).all():
+                row.state, row.created_at = "succeeded", clock.now
+                row.result_json = dump({"report": {"episode_id": ident}})
+        clock.now += w.PREFLIGHT_MAX_WAIT + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", [False, True])
+async def test_checks_that_ran_out_unseen_do_not_cost_a_ready_week_a_day(maker, tmp_path, monkeypatch, caplog, blocked):
+    # Mutation: count proofs the app never got to as unused work. Weeks 2 to 6
+    # of the video league stood still that way on 2026-12-29.
+    ident, clock = await ready_episode(maker, tmp_path, monkeypatch)
+    await spent_unseen(maker, ident, clock)
+    clock.now -= w.PREFLIGHT_MAX_WAIT + 1
+    async with maker.begin() as db:
+        for row in (await db.scalars(select(GenerationCandidate).where(GenerationCandidate.feature == "recap_video"))).all():
+            await db.delete(row)
+    count = len(await preflights(maker))
+    if blocked:
+        async def reserved(*args):
+            return "monthly_limit_reserved"
+        monkeypatch.setattr(planner, "waiting_reason", reserved)
+    clock.now += w.PREFLIGHT_READY_WAIT - 60
+    await w.advance_media(maker)
+    assert len(await preflights(maker)) == count
+    clock.now += 120
+    await w.advance_media(maker)
+    assert len(await preflights(maker)) == count + (0 if blocked else 1)
+    assert ("reason=monthly_limit_reserved" in caplog.text) is blocked

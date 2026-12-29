@@ -7,13 +7,14 @@ import hashlib
 import json
 import logging
 import secrets
+from functools import partial
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import aliased
 
 from app.config import get_settings
 from app.services.generation.commands import LEASE_SECONDS, require_actor
-from app.services.generation.models import ArtifactHead, ContentArtifact, GenerationOperation, stamp
+from app.services.generation.models import ArtifactHead, ContentArtifact, GenerationCandidate, GenerationOperation, LeagueSeason, LeagueSeries, stamp
 from app.services.generation.recap_models import RecapAsset, RecapBudgetAllocation, RecapEpisode, RecapProviderAttempt, RecapStage
 from app.services.generation.store import Conflict, Held, OwnershipLost, audit, digest, dump, lock_control, resolve_policy
 
@@ -30,6 +31,7 @@ UNSENT_HELD = "paid_checkpoint_reconciliation_required"
 NOT_PASSING = (UNSENT_HELD, "restore_reapproval_required", "recap_facts_changed", "input_revision_required")
 PREFLIGHT_MAX_AGE = 3600
 PREFLIGHT_MAX_WAIT = 86400
+PREFLIGHT_READY_WAIT = 3 * 3600  # The most when nothing else stands in the way.
 # API integration seams, deliberately unconfigured. Each is a concrete adapter,
 # not a remotely configurable callable, import path, or client success flag.
 PREFLIGHT_CONFIG = None  # () -> exact nonsecret provider/voice/config snapshot
@@ -213,6 +215,14 @@ async def prepare_preflight(db, episode_id, *, actor_id, reason, use=None):
         since = use["since"]
         unused = 1 if since is None else max(1, sum(row.created_at >= since for row in spent))
         wait = min(PREFLIGHT_MAX_AGE * 2 ** min(unused - 1, 10), PREFLIGHT_MAX_WAIT)
+        if wait > PREFLIGHT_READY_WAIT and use.get("check") and spent[0].created_at + PREFLIGHT_READY_WAIT <= stamp():
+            # Proofs can expire unused only because the app never got to them.
+            # Raises the real reason when something does stand in the way.
+            await use["check"]()
+            offered = await db.scalar(select(func.max(GenerationCandidate.eligible_at)).where(
+                GenerationCandidate.subject == "recap_video:" + episode_id))
+            if (offered or 0) < spent[0].created_at:  # Offered and not taken keeps the long wait.
+                wait = PREFLIGHT_READY_WAIT
         if spent[0].created_at + wait > stamp():
             return spent[0]
     job = GenerationOperation(kind="media_preflight", feature="recap_video", league_id=episode.league_id,
@@ -261,6 +271,22 @@ async def prepare_episode_script(db, episode_id, *, cache_dir, published_script_
     candidate = await observe(db, series_id=episode.series_id, league_id=episode.league_id,
         feature="recap_video", subject="recap_video:" + episode_id, event=episode.period_id, payload=payload)
     return candidate
+
+
+async def require_script_wanted(db, episode_id, *, cache_dir, published_script_ids=()):
+    """Everything a script needs except the free proof. Raises what is missing."""
+    from app.services.generation.planner import waiting_reason
+    from app.services.recap_video.contracts import prepare_script
+    episode = await db.get(RecapEpisode, episode_id)
+    config = await resolve_policy(db, episode.series_id)
+    feature = config["policy"]["features"]["recap_video"]
+    if config["blocked_by"] or feature["paused"] or feature["mode"] != "automatic":
+        raise Held("writing_paused")
+    payload = await prepare_script(db, episode_id, cache_dir=cache_dir, published_script_ids=published_script_ids)
+    reason = await waiting_reason(db, await db.get(LeagueSeries, episode.series_id),
+        await db.get(LeagueSeason, episode.league_id), "recap_video", payload)
+    if reason:
+        raise Held(reason)
 
 
 async def _current(db, stage, *, now):
@@ -907,6 +933,11 @@ async def advance_media(maker):
                 if use is None:
                     await preparation_attention(db, episode_id)
                     continue
+                selections = ()
+                if episode.lifecycle in ('ready', 'waiting_for_article'):
+                    selections = await PUBLISHED_SCRIPT_SELECTIONS(db, episode.series_id) if PUBLISHED_SCRIPT_SELECTIONS else ()
+                    use["check"] = partial(require_script_wanted, db, episode_id,
+                        cache_dir=get_settings().cache_dir, published_script_ids=selections)
                 async with db.begin_nested():
                     from app.services.recap_video.qualification import qualification_status
                     from app.services.generation.recap_models import RecapStandingAuthorization
@@ -933,7 +964,6 @@ async def advance_media(maker):
                         await preparation_attention(db, episode_id)
                         continue
                     await require_media_preflight(db, episode.episode_id)
-                    selections = await PUBLISHED_SCRIPT_SELECTIONS(db, episode.series_id) if PUBLISHED_SCRIPT_SELECTIONS else ()
                     await prepare_episode_script(db, episode.episode_id, cache_dir=get_settings().cache_dir,
                         published_script_ids=selections)
                 await preparation_attention(db, episode_id)
