@@ -18,7 +18,7 @@ from difflib import SequenceMatcher
 
 from app.services.recap_video.audio import _tokens, script_segments, verify_speech, word_text
 
-VERIFIER = "automatic-speech-match-v5"
+VERIFIER = "automatic-speech-match-v6"
 MAX_DIFFERENT = .25  # of the words in the script; more than this is a bad recording
 MAX_ADDED = 2        # words dropped or added in one place
 FACTS = frozenset("""not no never none won win wins winning lost lose loses losing loss losses tied tie beat beats beating
@@ -55,7 +55,9 @@ def _join_numbers(tokens):
         point = index if token == "point" else index + 1 if token.isdigit() else None
         if point is not None and tokens[point:point + 1] == ["point"]:
             end = point + 1
-            while end < len(tokens) and re.fullmatch(r"\d", tokens[end]):
+            # In '1 point 1 3 point 1' the 3 begins the next number.
+            while end < len(tokens) and re.fullmatch(r"\d", tokens[end]) and (
+                    end == point + 1 or tokens[end + 1:end + 2] != ["point"]):
                 end += 1
             if end > point + 1:
                 part = "".join(tokens[point + 1:end]).rstrip("0")
@@ -76,7 +78,7 @@ def spoken(text, *, signed=True):
     text = re.sub(r"(?<![\d.])\.(?=\d)", " 0.", text)              # ".4"
     text = re.sub(r"\b(\d{1,2})(?:st|nd|rd|th)\b",
         lambda m: ORDINALS[int(m[1]) - 1] if 1 <= int(m[1]) <= 20 else m[0], text)
-    return [token for sentence in re.split(r"(?<=[.!?;:])\s+", text) for token in _join_numbers(_tokens(sentence))]
+    return [token for sentence in re.split(r"(?<=[.!?;:,])\s+", text) for token in _join_numbers(_tokens(sentence))]
 
 
 def _units(words, *, signed=True):

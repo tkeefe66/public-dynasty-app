@@ -304,7 +304,7 @@ def require_approved_script(payload, saved, attempts):
         accepted = finish_script(written, saved["claims"], saved["published_article"], final)[0]
         if (len(attempts) not in (2, 4) or len(reviews) != len(attempts) // 2
                 or normalized != accepted
-                or set(final["checked_segment_ids"]) != {"opening", "closing", *[s["id"] for s in normalized["segments"]]}
+                or not {"opening", "closing", *[s["id"] for s in normalized["segments"]]} <= set(final["checked_segment_ids"])
                 or validate_script(normalized, saved["claims"], saved["published_article"])
                 or any(payload.get(k) != saved[k] for k in ("claims", "episode_id", "source_digest", "recap_facts_digest"))
                 or payload.get("article_digest") != saved["published_article"]["digest"]):

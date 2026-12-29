@@ -146,7 +146,11 @@ class RecapVideoWriter:
                         "quote": premise["premise"], "evidence": "Published premise repeated without intentional callback explanation"})
             verdict = self._call(stage, {**evidence, "script": script, "deterministic_issues": issues})
             expected = {"opening", "closing", *[s["id"] for s in script["segments"]]}
-            if set(verdict["checked_segment_ids"]) != expected:
+            checked = set(verdict["checked_segment_ids"])
+            if checked != expected:
+                log.warning("Recap video review stage=%s parts not checked=%s extra=%s", stage,
+                    sorted(expected - checked), [str(i)[:40] for i in sorted(checked - expected)][:10])
+            if not expected <= checked:  # A name of nothing in the script ("premises") hides nothing.
                 raise ScriptHold([{"code": "review_incomplete"}])
             if (not all(verdict["checks"].values()) or not verdict["approved"]) and not verdict["issues"]:
                 raise ScriptHold([{"code": "review_incomplete"}])

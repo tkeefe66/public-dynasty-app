@@ -293,7 +293,7 @@ async def test_managed_writer_checkpoint_to_durable_private_script(maker, tmp_pa
         "segments": [{"id": c["id"], "owner_ids": c["owner_ids"], "matchup_ids": c["matchup_ids"],
             "claim_ids": [c["id"]], "text": "Both owners tied this matchup.", "spoken_numbers": []}
             for c in saved["claims"]["claims"] if c["kind"] == "result"]}
-    review = {"approved": True, "issues": [], "checked_segment_ids": ["opening", "closing", *[s["id"] for s in script["segments"]]],
+    review = {"approved": True, "issues": [], "checked_segment_ids": ["opening", "closing", *[s["id"] for s in script["segments"]], "premises"],  # One name too many is harmless.
         "checks": {k: True for k in ("facts", "article_agreement", "coverage", "spoken_numbers", "premise_variety")}}
     class Transport:
         requests = []

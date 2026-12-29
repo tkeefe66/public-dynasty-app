@@ -52,6 +52,18 @@ def test_review_covers_every_segment_and_saved_article_context():
     assert "Corrected published roast" in client.requests[1]["messages"][0]["content"]
 
 
+def test_a_review_that_names_something_extra_still_covers_the_script():
+    # Mutation: throw away two paid reviews because the list also said "premises".
+    from sleeper_dynasty.engine.recap_video_claims import compile_claims
+    from sleeper_dynasty.llm.recap_video_writer import RecapVideoWriter
+    claims = compile_claims(snapshot())
+    script = script_for(claims)
+    verdict = review(script)
+    verdict["checked_segment_ids"].append("premises")
+    done = RecapVideoWriter(client=Client([script, verdict])).write(claims, {"digest": "published-revision-2", "markdown": "Roast"})
+    assert done["reviews"][-1]["checked_segment_ids"][-1] == "premises"
+
+
 def test_approved_complete_script_retains_numbers_and_prompt_contract():
     # Mutation: hard truncate longer scripts or inject raw multi-megabyte snapshots into prompts.
     from sleeper_dynasty.engine.recap_video_claims import compile_claims

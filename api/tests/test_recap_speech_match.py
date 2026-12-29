@@ -78,6 +78,10 @@ def test_win_written_as_wind_is_the_same_word():
     ("Joe is one and oh and sitting on top.", "Joe is 1-0 and sitting on top.", 1),
     ("Tom is oh and one and needs a win.", "Tom is 0-1 and needs a win.", 1),
     ("It ended there. Eighty... one point... three. That is the margin.", "It ended there. 81.3. That is the margin.", 0),
+    ("The wheels come off: one point one, three point one, three point three, four point four. Josh Allen carried.",
+        "The wheels come off. 1.1, 3.1, 3.3, 4.4. Josh Allen carried.", 0),
+    ("The wheels come off... one point one... three point one... four point four. Josh Allen carried.",
+        "The wheels come off 1.1 3.1 4.4 Josh Allen carried.", 0),
 ])
 def test_records_and_paused_numbers_are_the_same(said, heard, count):
     # Mutation: hold a finished video because 'oh and one' was written 0-1.
