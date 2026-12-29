@@ -76,6 +76,10 @@ def test_win_written_as_wind_is_the_same_word():
 @pytest.mark.parametrize("said,heard,count", [  # seen live 2026-12-29
     ("Chris falls to oh and one today.", "Chris falls to 0 and 1 today.", 0),
     ("Sometimes workmanlike beats spectacular, Tom.", "Sometimes workmen like beat spectacular, Tom.", 1),
+    ("Ninety-five against one seventy-four is a closed casket.", "95 against 174 is a closed casket.", 0),
+    ("Tom ran a one eighty-one and left.", "Tom ran a 181 and left.", 0),
+    ("Tom had one oh four point five and left.", "Tom had 104.5 and left.", 0),
+    ("Tom def. Joe today.", "Tom defeated Joe today.", 0),
     ("Joe is one and oh and sitting on top.", "Joe is 1-0 and sitting on top.", 1),
     ("Tom is oh and one and needs a win.", "Tom is 0-1 and needs a win.", 1),
     ("It ended there. Eighty... one point... three. That is the margin.", "It ended there. 81.3. That is the margin.", 0),
@@ -92,6 +96,8 @@ def test_records_and_paused_numbers_are_the_same(said, heard, count):
 @pytest.mark.parametrize("said,heard", [
     ("Chris falls to oh and one today.", "Chris falls to 1 and 1 today."),
     ("Joe is one and oh today.", "Joe is 1 and 1 today."), ("Tom beats Joe.", "Tom lost Joe."),
+    ("He ran a one seventy-four.", "He ran a 147."), ("He ran a one oh four.", "He ran a 14."),
+    ("Tom def. Joe today.", "Tom lost Joe today."),
     ("Tom wins this one.", "Tom loses this one."), ("Tom beats Joe.", "Joe beat Tom."), ("Eighty... one point three.", "80 points 3."),
     ("Eighty... one point three.", "81.4."), ("Kaylee never lost on Sunday.", "Kaylee lost on Sunday."), ("Kaylee won on Sunday.", "Kaylee on Sunday."),
     ("He had fifteen.", "He had fifty."),

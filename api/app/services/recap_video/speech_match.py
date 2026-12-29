@@ -18,7 +18,7 @@ from difflib import SequenceMatcher
 
 from app.services.recap_video.audio import _tokens, script_segments, verify_speech, word_text
 
-VERIFIER = "automatic-speech-match-v7"
+VERIFIER = "automatic-speech-match-v8"
 MAX_DIFFERENT = .25  # of the words in the script; more than this is a bad recording
 MAX_ADDED = 2        # words dropped or added in one place
 FACTS = frozenset("""not no never none won win wins winning lost lose loses losing loss losses tied tie beat beats beating
@@ -28,7 +28,7 @@ ORDINALS = """first second third fourth fifth sixth seventh eighth ninth tenth e
  fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth twentieth""".split()
 # Said the same, written differently.
 SOUND = {"2": "to", "too": "to", "4": "for", "8": "ate", "1": "won", "buy": "bye", "by": "bye",
-    "wind": "win", "winds": "win", "oh": "0",
+    "wind": "win", "winds": "win", "oh": "0", "def": "defeated",
     # A dropped or added final s changes nothing about who won.
     "wins": "win", "beats": "beat", "loses": "lose", "losses": "loss", "defeats": "defeat", "points": "point"}
 
@@ -103,12 +103,20 @@ def _units(words, *, signed=True):
     return total, units
 
 
-def _join_tens(tokens):
-    """'80 1' is 81 when the narrator paused inside the number."""
+def _join_said(tokens):
+    """'80 1' is 81, '1 74' is 174 and '1 oh 4' is 104: how a score is said, not another score."""
     out = []
-    for token in tokens:
+    for token in ("0" if t == "oh" else t for t in tokens):
         if out and re.fullmatch(r"[2-9]0", out[-1]) and re.fullmatch(r"[1-9](?:\.\d+)?", token):
             out[-1] = out[-1][0] + token
+        else:
+            out.append(token)
+    tokens, out = out, []
+    for token in tokens:
+        if out and re.fullmatch(r"[1-9]", out[-1]) and re.fullmatch(r"[1-9]\d(?:\.\d+)?", token):
+            out[-1] += token
+        elif len(out) > 1 and re.fullmatch(r"[1-9]", out[-2]) and out[-1] == "0" and re.fullmatch(r"[1-9](?:\.\d+)?", token):
+            out[-2:] = [out[-2] + "0" + token]
         else:
             out.append(token)
     return out
@@ -116,7 +124,7 @@ def _join_tens(tokens):
 
 def _same_sound(old, new):
     """'match up' is 'matchup', '1.1' is 'one point... one', and '81.3' is 'eighty... one point three'."""
-    old, new = (_join_numbers(_join_tens(side)) for side in (old, new))
+    old, new = (_join_numbers(_join_said(side)) for side in (old, new))
     return "".join(SOUND.get(t, t) for t in old) == "".join(SOUND.get(t, t) for t in new)
 
 
