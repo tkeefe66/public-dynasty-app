@@ -73,8 +73,21 @@ def test_win_written_as_wind_is_the_same_word():
         check("The loss counts, an 11.82 margin.", "The wind counts, an 11.82 margin.")
 
 
+@pytest.mark.parametrize("said,heard,count", [  # seen live 2026-12-29
+    ("Chris falls to oh and one today.", "Chris falls to 0 and 1 today.", 0),
+    ("Joe is one and oh and sitting on top.", "Joe is 1-0 and sitting on top.", 1),
+    ("Tom is oh and one and needs a win.", "Tom is 0-1 and needs a win.", 1),
+    ("It ended there. Eighty... one point... three. That is the margin.", "It ended there. 81.3. That is the margin.", 0),
+])
+def test_records_and_paused_numbers_are_the_same(said, heard, count):
+    # Mutation: hold a finished video because 'oh and one' was written 0-1.
+    assert check(said, heard) == count
+
+
 @pytest.mark.parametrize("said,heard", [
-    ("Kaylee never lost on Sunday.", "Kaylee lost on Sunday."), ("Kaylee won on Sunday.", "Kaylee on Sunday."),
+    ("Chris falls to oh and one today.", "Chris falls to 1 and 1 today."),
+    ("Joe is one and oh today.", "Joe is 1 and 1 today."), ("Eighty... one point three.", "80 points 3."),
+    ("Eighty... one point three.", "81.4."), ("Kaylee never lost on Sunday.", "Kaylee lost on Sunday."), ("Kaylee won on Sunday.", "Kaylee on Sunday."),
     ("He had fifteen.", "He had fifty."),
     ("He had one hundred fifteen today.", "He had 100 today."), ("He had some today.", "He had 15 some today.")])
 def test_what_would_change_the_meaning_is_not(said, heard):

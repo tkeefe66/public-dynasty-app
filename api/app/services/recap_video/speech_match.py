@@ -18,7 +18,7 @@ from difflib import SequenceMatcher
 
 from app.services.recap_video.audio import _tokens, script_segments, verify_speech, word_text
 
-VERIFIER = "automatic-speech-match-v4"
+VERIFIER = "automatic-speech-match-v5"
 MAX_DIFFERENT = .25  # of the words in the script; more than this is a bad recording
 MAX_ADDED = 2        # words dropped or added in one place
 FACTS = frozenset("""not no never none won win wins winning lost lose loses losing loss losses tied tie beat beats beating
@@ -28,7 +28,7 @@ ORDINALS = """first second third fourth fifth sixth seventh eighth ninth tenth e
  fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth twentieth""".split()
 # Said the same, written differently.
 SOUND = {"2": "to", "too": "to", "4": "for", "8": "ate", "1": "won", "buy": "bye", "by": "bye",
-    "wind": "win", "winds": "wins"}
+    "wind": "win", "winds": "wins", "oh": "0"}
 
 
 class Unmatched(ValueError):
@@ -99,9 +99,20 @@ def _units(words, *, signed=True):
     return total, units
 
 
+def _join_tens(tokens):
+    """'80 1' is 81 when the narrator paused inside the number."""
+    out = []
+    for token in tokens:
+        if out and re.fullmatch(r"[2-9]0", out[-1]) and re.fullmatch(r"[1-9](?:\.\d+)?", token):
+            out[-1] = out[-1][0] + token
+        else:
+            out.append(token)
+    return out
+
+
 def _same_sound(old, new):
-    """'match up' is 'matchup', and '1.1' is 'one point... one'."""
-    old, new = _join_numbers(old), _join_numbers(new)
+    """'match up' is 'matchup', '1.1' is 'one point... one', and '81.3' is 'eighty... one point three'."""
+    old, new = (_join_numbers(_join_tens(side)) for side in (old, new))
     return "".join(SOUND.get(t, t) for t in old) == "".join(SOUND.get(t, t) for t in new)
 
 
