@@ -313,3 +313,44 @@ async def test_checks_that_ran_out_unseen_do_not_cost_a_ready_week_a_day(maker, 
     await w.advance_media(maker)
     assert len(await preflights(maker)) == count + (0 if blocked else 1)
     assert ("reason=monthly_limit_reserved" in caplog.text) is blocked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("accepted,league,delivered,scores,reason", [
+    (True, True, True, True, ""),
+    (False, True, True, True, "recap_text_original_review_required"),
+    (True, False, True, True, "recap_text_original_review_required"),
+    (True, True, False, True, "recap_text_article_changed"),
+    (True, True, True, False, "recap_article_facts_changed")])
+async def test_only_the_week_the_owner_accepted_needs_no_review_record(
+        maker, tmp_path, monkeypatch, accepted, league, delivered, scores, reason):
+    # Mutation: let any unreviewed recap through, or drop the other checks with it.
+    from app.services.generation.models import GenerationOutbox
+    from app.services.recap_video import text_authority, video_scope
+    from app.services.recap_video.contracts import bind_delivered_article
+    ident, _ = await ready_episode(maker, tmp_path, monkeypatch)
+    monkeypatch.setattr(text_authority, "OWNER_ACCEPTED_WEEKS", {(2026, 4 if accepted else 2)})
+
+    async def named(db, series_id):
+        return league
+
+    monkeypatch.setattr(video_scope, "is_video_series", named)
+    if not scores:
+        await change_schedule_label(maker, ident, points="1.01")
+    async with maker.begin() as db:
+        episode, article = await db.get(RecapEpisode, ident), await db.get(ContentArtifact, "article")
+        episode.article_digest, article.provenance = "", "legacy_unreviewed"
+        (await db.scalar(select(GenerationOutbox).where(GenerationOutbox.key == "artifact:article"))).delivered = delivered
+        if reason:
+            with pytest.raises(w.Held, match=reason):
+                await bind_delivered_article(db, episode)
+            assert episode.article_digest == ""
+        else:
+            assert await bind_delivered_article(db, episode)
+            assert episode.article_digest == article.digest
+
+
+def test_the_owner_accepted_one_week():
+    # Mutation: widen the exception without the owner.
+    from app.services.recap_video.text_authority import OWNER_ACCEPTED_WEEKS
+    assert OWNER_ACCEPTED_WEEKS == {(2026, 2)}

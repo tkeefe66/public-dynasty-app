@@ -9,6 +9,23 @@ from app.services.generation.recap_models import RecapObservation
 from app.services.recap_video.readiness import evaluate_readiness
 
 
+# Weeks whose recap was published before review records were kept, and which the
+# owner accepted for a video as it stands: 2026 week 2, on 2026-12-29. Only for
+# the leagues that get videos. A new entry is the owner's decision.
+OWNER_ACCEPTED_WEEKS = {(2026, 2)}
+
+
+async def _require_review(db, episode, job):
+    """A record that this recap was checked when written, or the owner's own word for it."""
+    if job and await db.scalar(select(ProviderAttempt.id).where(
+            ProviderAttempt.operation_id == job.id, ProviderAttempt.stage > 0).limit(1)):
+        return
+    from app.services.recap_video.video_scope import is_video_series
+    if (episode.season, episode.week) in OWNER_ACCEPTED_WEEKS and await is_video_series(db, episode.series_id):
+        return
+    raise Held('recap_text_original_review_required')
+
+
 async def reviewed_article(db, episode):
     """Canonical head + delivered projection + original review receipts."""
     rows = (await db.scalars(select(ContentArtifact).join(ArtifactHead,
@@ -61,11 +78,8 @@ async def reviewed_article(db, episode):
         return artifact, payload, None
     job = await db.get(GenerationOperation, artifact.operation_id) if artifact.operation_id else None
     if not job or job.state != 'succeeded' or job.artifact_id != artifact.id or job.subject != artifact.subject:
-        raise Held('recap_text_original_review_required')
-    attempts = list((await db.scalars(select(ProviderAttempt).where(
-        ProviderAttempt.operation_id == job.id, ProviderAttempt.stage > 0).order_by(ProviderAttempt.stage))).all())
-    if not attempts:
-        raise Held('recap_text_original_review_required')
+        job = None
+    await _require_review(db, episode, job)
     return artifact, payload, job
 
 
