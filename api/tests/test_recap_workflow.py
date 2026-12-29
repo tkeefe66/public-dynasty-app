@@ -442,3 +442,26 @@ async def test_preflight_renewed_calibration_creates_fresh_free_proof(maker, tmp
         assert fresh.state == "queued"
         assert old.state == "succeeded" and (old.result_json, old.evidence_json) == saved
         assert await db.scalar(select(RecapProviderAttempt.id)) is None
+
+
+@pytest.mark.asyncio
+async def test_a_narration_piece_that_was_never_sent_is_asked_for_again(maker, tmp_path, monkeypatch):
+    # Mutation: an expired lease parks unsent narration for good, or an older parked piece is left behind.
+    _, target = await seed_media(maker, tmp_path, monkeypatch, "narrate")
+    now = stamp()
+    async with maker.begin() as db:
+        leased = await work.claim_stage(db, "narrator", {"narrate"}, now)
+        assert await work.claim_stage(db, "restart", {"narrate"}, leased["expires_at"]) is None
+        row = await db.get(RecapStage, target)
+        assert (row.state, row.next_attempt_at) == ("queued", leased["expires_at"] + 60)
+        row.state, row.reason = "held", work.UNSENT_HELD
+    async with maker.begin() as db:
+        await work.requeue_unsent(db, now)
+    async with maker.begin() as db:
+        leased = await work.claim_stage(db, "narrator", {"narrate"}, now)
+        await work.authorize_dispatch(db, **fence(leased), worker_id="narrator", now=now)
+        row = await db.get(RecapStage, target)
+        row.state, row.reason = "held", work.UNSENT_HELD
+    async with maker.begin() as db:
+        await work.requeue_unsent(db, now)
+        assert (await db.get(RecapStage, target)).state == "held"

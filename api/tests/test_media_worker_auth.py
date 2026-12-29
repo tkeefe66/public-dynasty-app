@@ -144,3 +144,24 @@ def test_a_refused_media_step_logs_its_reason(caplog):
     with caplog.at_level("WARNING"):
         assert translate(Held("media_calibration_required")).status_code == 409
     assert "media worker refused code=media_calibration_required" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('code,state',[('series_concurrency_busy','queued'),('monthly_limit_reached','running')])
+async def test_a_busy_league_releases_the_narration_piece(app,maker,tmp_path,monkeypatch,code,state):
+    # Mutation: the worker drops a refused piece and it stays leased until it is parked for good.
+    from app.routes import media_worker as routes
+    _,stage_id=await seed_media(maker,tmp_path,monkeypatch,'narrate')
+    monkeypatch.setenv('TRADE_GRADER_MEDIA_WORKER_TOKEN','synthetic-worker-secret-'*3)
+    monkeypatch.setenv('TRADE_GRADER_MEDIA_WORKER_ID','narrator')
+    monkeypatch.setenv('TRADE_GRADER_MEDIA_WORKER_CAPABILITIES','narrate')
+    monkeypatch.setattr(routes,'get_sessionmaker',lambda:maker)
+    async with maker.begin() as db: lease=await work.claim_stage(db,'narrator',{'narrate'},stamp())
+    async def refuse(*args,**kwargs): raise work.Held(code)
+    monkeypatch.setattr(work,'authorize_dispatch',refuse)
+    async with AsyncClient(transport=ASGITransport(app=app),base_url='http://testserver',headers={'Authorization':'Bearer '+'synthetic-worker-secret-'*3}) as client:
+        sent=await client.post('/api/internal/media/authorize-dispatch',json=fence(lease))
+        assert sent.status_code==409 and code in sent.text
+    async with maker() as db:
+        row=await db.get(RecapStage,stage_id)
+        assert row.state==state and (state=='running' or row.next_attempt_at>stamp())

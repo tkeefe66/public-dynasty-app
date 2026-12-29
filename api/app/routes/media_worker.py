@@ -270,6 +270,12 @@ async def dispatch(request: Request, worker=Depends(require_media_worker)):
         # Commit succeeded before exposing one-time authority to worker.
         return result
     except (Held, Conflict) as exc:
+        if isinstance(exc, Held) and exc.code in work.BUSY:
+            try:
+                async with get_sessionmaker().begin() as db:
+                    await work.release_unsent(db, **body.model_dump(), worker_id=worker.worker_id, reason=exc.code)
+            except (Held, Conflict):
+                pass  # The lease ends by itself and the piece is asked for again then.
         raise translate(exc) from None
 
 

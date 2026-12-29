@@ -18,16 +18,17 @@ from difflib import SequenceMatcher
 
 from app.services.recap_video.audio import _tokens, script_segments, verify_speech, word_text
 
-VERIFIER = "automatic-speech-match-v3"
+VERIFIER = "automatic-speech-match-v4"
 MAX_DIFFERENT = .25  # of the words in the script; more than this is a bad recording
 MAX_ADDED = 2        # words dropped or added in one place
-FACTS = frozenset("""not no never none won win wins winning lost lose loses losing tied tie beat beats beating
+FACTS = frozenset("""not no never none won win wins winning lost lose loses losing loss losses tied tie beat beats beating
  defeated defeats defeat edged edges winner loser points point percent dollars minus plus hundred thousand million
  half double triple more less fewer over under than""".split())
 ORDINALS = """first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth
  fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth twentieth""".split()
 # Said the same, written differently.
-SOUND = {"2": "to", "too": "to", "4": "for", "8": "ate", "1": "won", "buy": "bye", "by": "bye"}
+SOUND = {"2": "to", "too": "to", "4": "for", "8": "ate", "1": "won", "buy": "bye", "by": "bye",
+    "wind": "win", "winds": "wins"}
 
 
 class Unmatched(ValueError):
@@ -126,7 +127,7 @@ def _problem(old, new, owners):
         return ""  # Nothing else was heard in its place, so nothing false is said.
     names = bool(new) and all(t in owners for t in new)
     facts = [t for t in new if not t.isalpha() and "'" not in t or t in FACTS and t not in owners]
-    facts += [t for t in old if any(c.isdigit() for c in t) or t in FACTS and not names]
+    facts += [t for t in old if any(c.isdigit() for c in t) or SOUND.get(t, t) in FACTS and not names]
     if facts:
         return "fact " + said
     if set(new) & owners and {t for t in old if len(t) > 2} & (owners - set(new)):

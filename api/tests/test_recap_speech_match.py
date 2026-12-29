@@ -66,6 +66,13 @@ def test_words_the_recognizer_left_out_are_settled(said, heard):
     assert check(said, heard) in (1, 2)
 
 
+def test_win_written_as_wind_is_the_same_word():
+    # Mutation: hold a finished video over the recognizer's 'the wind counts' (seen live 2026-12-29).
+    assert check("The win counts, an 11.82 margin.", "The wind counts, an 11.82 margin.") == 0
+    with pytest.raises(Unmatched):
+        check("The loss counts, an 11.82 margin.", "The wind counts, an 11.82 margin.")
+
+
 @pytest.mark.parametrize("said,heard", [
     ("Kaylee never lost on Sunday.", "Kaylee lost on Sunday."), ("Kaylee won on Sunday.", "Kaylee on Sunday."),
     ("He had fifteen.", "He had fifty."),

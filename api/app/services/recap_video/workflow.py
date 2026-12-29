@@ -22,6 +22,10 @@ log = logging.getLogger(__name__)
 MEDIA_KINDS = frozenset({"preflight", "narrate", "speech_check", "render", "media_check"})
 LIFECYCLE = {"narrate": "narration", "speech_check": "speech_check", "render": "rendering", "media_check": "media_check"}
 BACKOFF = (60, 300, 900)
+BUSY = ("concurrency_busy", "series_concurrency_busy")
+BUSY_RETRY = 45      # A script request lasts about a minute.
+UNSENT_RETRY = 3600
+UNSENT_HELD = "paid_checkpoint_reconciliation_required"
 PREFLIGHT_MAX_AGE = 3600
 PREFLIGHT_MAX_WAIT = 86400
 # API integration seams, deliberately unconfigured. Each is a concrete adapter,
@@ -366,10 +370,41 @@ async def _expire(db, now):
             if attempt.state == "dispatching":
                 attempt.state = "unknown"
             row.state, row.reason = "needs_attention", "provider_outcome_unknown"
+        elif row.kind == "narrate" and attempt:
+            row.state, row.reason = "held", UNSENT_HELD
         elif row.kind == "narrate":
-            row.state, row.reason = "held", "paid_checkpoint_reconciliation_required"
+            _ask_again(row, now, "narration_not_sent")
         else:
             _retry_free(row, now)
+
+
+def _ask_again(row, now, reason, delay=None):
+    """Queue a narration piece that was never sent: without an attempt no money moved."""
+    if delay is None:
+        delay = BACKOFF[row.failures] if row.failures < len(BACKOFF) else UNSENT_RETRY
+        row.failures += 1
+    row.state, row.reason, row.lease_until, row.next_attempt_at = "queued", reason, 0, now + delay
+
+
+async def release_unsent(db, stage_id, generation, epoch, input_digest, *, worker_id, reason, now=None):
+    """The league or the narrator was busy. Ask again shortly instead of losing the piece."""
+    now = stamp() if now is None else now
+    row = await require_lease(db, stage_id, generation, epoch, input_digest, worker_id=worker_id, now=now)
+    if row.kind != "narrate" or await db.scalar(select(RecapProviderAttempt.id).where(
+            RecapProviderAttempt.stage_id == row.id)):
+        return
+    row.generation += 1
+    _ask_again(row, now, reason, BUSY_RETRY)
+
+
+async def requeue_unsent(db, now):
+    """Pieces an older build parked for good although nothing had been sent."""
+    rows = (await db.scalars(select(RecapStage).where(RecapStage.kind == "narrate", RecapStage.state == "held",
+        RecapStage.reason == UNSENT_HELD, ~select(RecapProviderAttempt.id).where(
+            RecapProviderAttempt.stage_id == RecapStage.id).exists()))).all()
+    for row in rows:
+        _ask_again(row, now, "narration_not_sent", 0)
+        log.info("recap narration piece asked for again stage=%s", row.id[:12])
 
 
 def _retry_free(row, now):
@@ -818,6 +853,7 @@ async def advance_media(maker):
         await lock_control(db)
         from app.services.recap_video import video_scope
         await video_scope.apply(db)
+        await requeue_unsent(db, stamp())
         episodes = (await db.scalars(select(RecapEpisode).where(RecapEpisode.lifecycle.in_(("ready", "waiting_for_article",
             "scripting", "narration", "speech_check", "rendering", "media_check", "review")),
             RecapEpisode.hold == "", RecapEpisode.admitted_at > 0).order_by(RecapEpisode.observed_at.desc()).limit(50))).all()
