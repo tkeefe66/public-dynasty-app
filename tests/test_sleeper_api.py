@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from sleeper_dynasty.api.sleeper import SleeperClient
+from sleeper_dynasty.engine.draft_signals import pick_holdings_value
 from sleeper_dynasty.models.league import League, Roster, Matchup, DraftPick
 
 from tests.helpers import load_fixture
@@ -136,6 +137,30 @@ class TestGetTradedPicks:
         assert picks[0].season == 2027
         assert picks[0].round == 1
         assert isinstance(picks[0], DraftPick)
+
+    @pytest.mark.asyncio
+    async def test_original_owner_is_the_drafting_team_not_the_last_seller(self, client):
+        """Sleeper: roster_id = whose pick it is, previous_owner_id = last seller.
+
+        They differ once a pick has moved more than once."""
+        resp = MagicMock()
+        resp.json.return_value = [
+            # Team 1's first: 1 -> 2 -> 3.
+            {"season": "2027", "round": 1, "roster_id": 1,
+             "previous_owner_id": 2, "owner_id": 3},
+            # Team 1's second: 1 -> 2 -> back to 1.
+            {"season": "2027", "round": 2, "roster_id": 1,
+             "previous_owner_id": 2, "owner_id": 1},
+        ]
+        with patch.object(client._client, "get", AsyncMock(return_value=resp)):
+            picks = await client.get_traded_picks("league_001")
+        assert [(p.original_owner_id, p.current_owner_id) for p in picks] == [(1, 3), (1, 1)]
+
+        # Each pick is worth 1, so value is simply the number of picks held.
+        held = pick_holdings_value(
+            traded_picks=picks, roster_ids=[1, 2, 3], seasons=[2027], num_rounds=2,
+            pick_values={(2027, 1): 1.0, (2027, 2): 1.0})
+        assert held == {1: 1.0, 2: 2.0, 3: 3.0}
 
 
 class TestGetDrafts:
