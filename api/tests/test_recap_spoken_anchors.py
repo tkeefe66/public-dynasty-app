@@ -73,3 +73,15 @@ def test_every_status_the_app_knows_can_be_spoken(status, line):
     claims["claims"][2]["status"] = status
     script = media_script({**payload(part("z", ["s"], "Quiet week.")), "claims": claims})
     assert script["segments"][0]["text"] == line + " Quiet week."
+
+
+@pytest.mark.parametrize("text", ["bravo22 beat Alpha One and one hundred one point five to ninety was plenty.",
+    "bravo22 cruised past Alpha One with one hundred one point five to ninety."])
+def test_a_number_heard_only_inside_another_does_not_stop_the_script(text):
+    # Mutation: refuse the script, as week 5 was on 2026-12-29 (numeric_anchor_ambiguous).
+    notes = [{"claim_id": "r1", "field": "score_b", "exact": "101", "spoken": "one hundred one"},
+             {"claim_id": "r1", "field": "score_a", "exact": "90", "spoken": "ninety"}]
+    script = media_script(payload(part("x", ["r1"], text, notes)))
+    assert script["segments"][0]["text"].endswith(text)
+    assert script["segments"][0]["spoken_numbers"] == notes[1:]
+    assert plan(script) == ["r1"]

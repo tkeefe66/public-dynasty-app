@@ -24,6 +24,22 @@ def _line(claim, names, *, score=False):
     return f"{owners[index]} beat {owners[1 - index]}" + (f", {points[index]} to {points[1 - index]}." if score else ".")
 
 
+def _audible(segment):
+    """Leave out a number note whose words are heard only inside another number.
+
+    "one hundred" inside "one hundred fifty" is in the text but is never spoken
+    as itself, so nothing can be timed by it. The text is not changed, and the
+    finished recording is still compared with every word of it.
+    """
+    from app.services.recap_video.audio import _tokens
+    tokens = _tokens(segment["text"])
+
+    def heard(note):
+        said = _tokens(note["spoken"])
+        return any(tokens[i:i + len(said)] == said for i in range(len(tokens) - len(said) + 1))
+    return {**segment, "spoken_numbers": [n for n in segment["spoken_numbers"] if heard(n)]}
+
+
 def media_script(payload):
     try:
         return _anchored(payload)
@@ -42,6 +58,9 @@ def _anchored(payload):
         except ValueError:
             return False
 
+    if passes(script["segments"]):
+        return script
+    script = {**script, "segments": [_audible(s) for s in script["segments"]]}
     if passes(script["segments"]):
         return script
     index = {c["id"]: c for c in claims["claims"]}
