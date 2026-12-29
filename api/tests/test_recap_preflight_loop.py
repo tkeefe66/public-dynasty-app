@@ -295,6 +295,7 @@ async def spent_unseen(maker, ident, clock, count=6):
 async def test_checks_that_ran_out_unseen_do_not_cost_a_ready_week_a_day(maker, tmp_path, monkeypatch, caplog, blocked):
     # Mutation: count proofs the app never got to as unused work. Weeks 2 to 6
     # of the video league stood still that way on 2026-12-29.
+    caplog.set_level("INFO")  # Another test may have left the loggers quieter.
     ident, clock = await ready_episode(maker, tmp_path, monkeypatch)
     await spent_unseen(maker, ident, clock)
     clock.now -= w.PREFLIGHT_MAX_WAIT + 1
