@@ -444,7 +444,9 @@ class SleeperClient:
             picks.append(DraftPick(
                 season=int(raw["season"]),
                 round=raw["round"],
-                original_owner_id=raw["previous_owner_id"],
+                # roster_id is whose pick it is; previous_owner_id is only the
+                # last seller, a different team once a pick moves twice.
+                original_owner_id=raw["roster_id"],
                 current_owner_id=raw["owner_id"],
             ))
         return picks

@@ -209,3 +209,13 @@ def test_no_row_for_a_position_with_no_need():
     )
     assert needs == []
     assert all(n.urgency for n in needs)
+
+
+def test_pick_traded_away_and_back_is_counted_once_in_its_round():
+    back_home = DraftPick(season=2027, round=2, original_owner_id=1, current_owner_id=1)
+    result = analyze_draft_capital(
+        roster_id=1, traded_picks=[back_home], total_rosters=10, num_rounds=4)
+    assert result.picks_by_season[2027] == 4
+    assert result.picks_by_season_round[(2027, 2)] == 1
+    assert result.picks_traded_away == 0
+    assert result.picks_acquired == 0
