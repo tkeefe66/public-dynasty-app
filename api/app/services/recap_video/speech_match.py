@@ -18,7 +18,7 @@ from difflib import SequenceMatcher
 
 from app.services.recap_video.audio import _tokens, script_segments, verify_speech, word_text
 
-VERIFIER = "automatic-speech-match-v6"
+VERIFIER = "automatic-speech-match-v7"
 MAX_DIFFERENT = .25  # of the words in the script; more than this is a bad recording
 MAX_ADDED = 2        # words dropped or added in one place
 FACTS = frozenset("""not no never none won win wins winning lost lose loses losing loss losses tied tie beat beats beating
@@ -28,7 +28,9 @@ ORDINALS = """first second third fourth fifth sixth seventh eighth ninth tenth e
  fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth twentieth""".split()
 # Said the same, written differently.
 SOUND = {"2": "to", "too": "to", "4": "for", "8": "ate", "1": "won", "buy": "bye", "by": "bye",
-    "wind": "win", "winds": "wins", "oh": "0"}
+    "wind": "win", "winds": "win", "oh": "0",
+    # A dropped or added final s changes nothing about who won.
+    "wins": "win", "beats": "beat", "loses": "lose", "losses": "loss", "defeats": "defeat", "points": "point"}
 
 
 class Unmatched(ValueError):
