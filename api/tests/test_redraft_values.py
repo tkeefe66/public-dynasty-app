@@ -86,6 +86,10 @@ class _MinimalClient:
 class _FakeSnapshotStore:
     def __init__(self):
         self.captures = []
+        self.siblings = {}
+
+    def sibling(self, source):
+        return self.siblings.setdefault(source, _FakeSnapshotStore())
 
     def capture(self, values, d):
         self.captures.append((values, d))
