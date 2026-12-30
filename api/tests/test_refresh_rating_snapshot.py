@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
+import pytest
+
 from app.services import refresh_service
 from app.services.chain_cache import ChainCacheEntry
 from app.services.rating_snapshot_store import RatingSnapshotStore
@@ -89,7 +91,7 @@ def test_refresh_writes_rating_snapshot_keyed_by_nfl_week(tmp_path: Path, monkey
 
     class Client:
         async def get_nfl_state(self):
-            return {"season": 2024, "week": 9}
+            return {"season": 2024, "week": 9, "season_type": "regular"}
 
     asyncio.run(refresh_service.refresh_league(
         Client(), "L1", cache_dir=tmp_path))
@@ -133,3 +135,24 @@ def test_refresh_snapshot_failure_does_not_fail_refresh(tmp_path: Path, monkeypa
         Client(), "L1", cache_dir=tmp_path))
     assert result.league_id == "L1"
     assert RatingSnapshotStore(cache_dir=tmp_path).read("L1") == {}
+
+
+@pytest.mark.parametrize("state", [
+    # Sleeper numbers the NFL playoffs from 1 again.
+    {"season": "2024", "week": 1, "season_type": "post"},
+    {"season": "2024", "week": 1, "season_type": "off"},
+    {"season": "2024", "week": 1, "season_type": "pre"},
+])
+def test_refresh_outside_the_regular_season_keeps_week_one(tmp_path: Path, monkeypatch, state):
+    _patch_grader(monkeypatch, _entry())
+    store = RatingSnapshotStore(cache_dir=tmp_path)
+    for week in ("2024-01", "2024-17", "2024-18"):
+        store.write("L1", week, {"u_a": 1501}, model="v2_dynasty")
+    before = store.read("L1")
+
+    class Client:
+        async def get_nfl_state(self):
+            return state
+
+    asyncio.run(refresh_service.refresh_league(Client(), "L1", cache_dir=tmp_path))
+    assert store.read("L1") == before

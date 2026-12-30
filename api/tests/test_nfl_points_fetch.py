@@ -152,3 +152,38 @@ def test_nfl_weeks_to_fetch_includes_wk18_and_caps_current_season():
     # offseason / unknown current week -> full seasons
     off = _nfl_weeks_to_fetch({2024}, current_sw=None)
     assert len(off) == 18 and (2024, 18) in off
+
+
+@pytest.mark.parametrize("season_type,week,expected_last_week", [
+    ("regular", 5, 5),
+    # Sleeper numbers the NFL playoffs from 1 again, and by then all 18
+    # regular-season weeks are played. 20 covers a feed that keeps counting.
+    ("post", 1, 18),
+    ("post", 20, 18),
+    ("off", 1, 18),
+])
+def test_playoff_week_number_does_not_hide_the_regular_season(
+        tmp_path, monkeypatch, season_type, week, expected_last_week):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import app.services.grader_io as io
+    from sleeper_dynasty.models.league import League
+
+    league = League("123", "Example", 2026, 2, ["WR"], {"rec": 1}, 15, 2, "in_season")
+    bundle = {"league_name": league.name, "season": 2026, "playoff_week_start": 15,
+              "roster_to_user": {}, "roster_records": {}, "owners": {}, "phase_map": {},
+              "matchups": {(league.league_id, 1, 1): {
+                  "players_points": {}, "players": [], "starters": []}}}
+    monkeypatch.setattr(io, "fetch_ktc_values", AsyncMock(return_value={}))
+    monkeypatch.setattr(io, "fetch_fantasycalc_values", AsyncMock(return_value={}))
+    monkeypatch.setattr(io, "_league_matchup_bundle", AsyncMock(return_value=bundle))
+    client = SimpleNamespace(
+        get_nfl_state=AsyncMock(return_value={
+            "season": "2026", "week": week, "season_type": season_type}),
+        get_stats=AsyncMock(return_value={"wr": {"rec": 5}}))
+    result = asyncio.run(io.pull_supporting_data(
+        client, [league], players={"wr": {"position": "WR"}},
+        league_cache=SimpleNamespace(cache_dir=tmp_path)))
+    assert sorted(result["nfl_points"]) == [
+        (2026, w) for w in range(1, expected_last_week + 1)]
