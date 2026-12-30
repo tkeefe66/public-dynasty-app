@@ -12,6 +12,7 @@ from slowapi.errors import RateLimitExceeded
 from app.auth.deps import require_admin, require_league_member
 from app.config import get_settings
 from app.db.engine import dispose_engine, init_engine
+from app.error_monitoring import init_error_monitoring
 from app.ratelimit import limiter
 from app.services.backup_service import backup_loop
 from app.services.analyst_scheduler import analyst_loop
@@ -30,22 +31,7 @@ def create_app() -> FastAPI:
     from app.services.recap_video.public_logging import install as redact_share_logs
     redact_share_logs()
 
-    # Error monitoring (inert unless TRADE_GRADER_SENTRY_DSN is set). The SDK
-    # auto-instruments FastAPI/Starlette, so unhandled errors are captured.
-    if settings.sentry_dsn:
-        import sentry_sdk
-        from app.services.oauth_telemetry import before_send
-
-        sentry_sdk.init(
-            dsn=settings.sentry_dsn,
-            traces_sample_rate=0.0,
-            send_default_pii=False,
-            # Frame locals default to ON and would ship whatever a failing
-            # frame happened to hold — Settings objects, credentials, tokens.
-            # A routine R2 outage must not become a secret disclosure.
-            include_local_variables=False,
-            before_send=before_send,
-        )
+    init_error_monitoring(settings)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):

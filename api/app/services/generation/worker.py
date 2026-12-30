@@ -3,6 +3,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import time
 import uuid
 
 from sqlalchemy import func, select
@@ -37,6 +38,10 @@ from app.services.generation.transport import AnthropicTransport
 
 log = logging.getLogger(__name__)
 
+# How often an idle worker looks for video work. One pass holds the global
+# generation lock for seconds; at every 5-second cycle that made unrelated
+# claims wait 2 to 5 seconds and kept the API and Postgres busy all day.
+MEDIA_IDLE_SECONDS = 30
 
 BUSY = ("concurrency_busy", "series_concurrency_busy", "provider_cooldown", "worker_draining",
         "provider_unavailable", "provider_key_missing")
@@ -148,8 +153,11 @@ async def admit_automatic(maker):
 
 
 class Worker:
-    def __init__(self, maker, cache_dir, *, transport=None, epoch="", stop_event=None):
+    def __init__(self, maker, cache_dir, *, transport=None, epoch="", stop_event=None,
+                 media_idle_seconds=0, isolate_refresh=False):
         self.maker, self.cache_dir = maker, cache_dir
+        self.media_idle_seconds, self.isolate_refresh = media_idle_seconds, isolate_refresh
+        self._media_due = 0.0
         self.id = str(uuid.uuid4())
         self.gateway = Gateway(maker, transport or AnthropicTransport(), epoch=epoch,
                                stop_event=stop_event)
@@ -211,16 +219,34 @@ class Worker:
         await self.gateway.reconcile_receipts()
         from app.services.generation.publication import drain
         await drain(self.maker, self.cache_dir, execution_role="api-projector")
-        from app.services.recap_video.workflow import advance_media
-        await advance_media(self.maker)
+        if time.monotonic() >= self._media_due:
+            from app.services.recap_video.workflow import advance_media
+            await advance_media(self.maker)
+            # Counted from the end of the pass, so a slow one cannot run back to back.
+            self._media_due = time.monotonic() + self.media_idle_seconds
         async with self.maker.begin() as db:
             job = await claim_operation(db, self.id)
         if job is None:
             return False
+        try:
+            return await self.execute(job)
+        finally:
+            # A finished script is what a video waits for. League checks can
+            # wait for the next pass: eleven of them run back to back.
+            if job.kind == "generation":
+                self._media_due = 0.0
+
+    async def execute(self, job):
+        """Run one claimed job and record its outcome, whatever it is."""
         heartbeat = asyncio.create_task(self.heartbeat(job))
         publishing = False
         try:
-            if job.kind != "generation":
+            if job.kind == "refresh" and self.isolate_refresh:
+                # The child records the outcome. Only its unexplained death
+                # raises here, and is then recorded like any other failure.
+                from app.services.generation.refresh_process import refresh_in_child
+                await refresh_in_child(job.id, job.generation, cache_dir=self.cache_dir)
+            elif job.kind != "generation":
                 await self.refresh(job)
             else:
                 from app.services.generation.artifacts import save_artifact
@@ -299,7 +325,8 @@ async def worker_loop(cache_dir, *, stop_event=None):
     from app.db.engine import get_sessionmaker
     stop_event = stop_event or asyncio.Event()
     worker = Worker(get_sessionmaker(), cache_dir, epoch=get_settings().generation_execution_epoch,
-                    stop_event=stop_event)
+                    stop_event=stop_event, media_idle_seconds=MEDIA_IDLE_SECONDS,
+                    isolate_refresh=get_settings().isolate_refresh)
     while not stop_event.is_set():
         try:
             from app.services.generation.self_repair import maybe_sweep
