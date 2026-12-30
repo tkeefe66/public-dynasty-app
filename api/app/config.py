@@ -21,6 +21,10 @@ class Settings(BaseSettings):
     # Cloud monitor is activated only after explicit scope/email setup and proof.
     recap_monitor_enabled: bool = False
     refresh_interval_seconds: int = 3 * 3600
+    # Full league refreshes run in a short-lived child process, so the API does
+    # not keep their memory. False runs them in the API again, without a deploy
+    # of older code (env: TRADE_GRADER_ISOLATE_REFRESH).
+    isolate_refresh: bool = True
     llm_model: str | None = None  # env: TRADE_GRADER_LLM_MODEL — overrides all writer defaults
     # Separately configured epoch must match owner activation. Restore rotates
     # holds generation; activation requires rotating the deployment value.
