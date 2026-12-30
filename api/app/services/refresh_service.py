@@ -31,6 +31,8 @@ async def _snapshot_ratings(
 ) -> None:
     """Persist the all-time GM ratings under the current NFL week (▲▼ trend).
 
+    Regular season only: the arrow then keeps its last regular-season reading.
+
     Best-effort: any failure (no get_nfl_state, network error, empty state)
     logs and is swallowed so refresh never fails on snapshotting."""
     try:
@@ -41,6 +43,10 @@ async def _snapshot_ratings(
         season = state.get("season")
         week = state.get("week")
         if season is None or week is None:
+            return
+        # Week numbers restart in the NFL playoffs (and preseason), so writing
+        # then would replace this season's early weeks.
+        if state.get("season_type") != "regular":
             return
         week_key = f"{int(season):04d}-{int(week):02d}"
         ratings = all_time_ratings(entry)

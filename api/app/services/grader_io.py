@@ -428,7 +428,10 @@ async def pull_supporting_data(
     current_sw = None
     try:
         st = await client.get_nfl_state()
-        if st.get("season") and st.get("week"):
+        # Only a regular-season week limits what has been played. Sleeper numbers
+        # the NFL playoffs from 1 again, which read here as "only week 1 is in".
+        if (st.get("season") and st.get("week")
+                and st.get("season_type") not in ("post", "off")):
             current_sw = (int(st["season"]), int(st["week"]))
     except Exception:
         pass
