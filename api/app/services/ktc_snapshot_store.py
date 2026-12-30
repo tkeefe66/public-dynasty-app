@@ -14,6 +14,7 @@ from pathlib import Path
 
 from sleeper_dynasty.models.player import KTCValue
 from sleeper_dynasty.util.atomic import write_json_atomic
+from sleeper_dynasty.util.name_match import normalize_player_name
 
 log = logging.getLogger(__name__)
 
@@ -24,6 +25,8 @@ _SUBDIR = "snapshots"
 # its own. They must never share: a dynasty price applied to a redraft trade is
 # the exact silent-mispricing bug this separation exists to prevent, and the two
 # tables are keyed the same way, so nothing but the directory keeps them apart.
+# `fantasycalc` holds FantasyCalc's dynasty list. It is on another scale from
+# KeepTradeCut's, so it is recorded but no grade reads it yet.
 _DEFAULT_SOURCE = "dynasty"
 
 
@@ -41,6 +44,10 @@ class KtcSnapshotStore:
         self.source = source
         self.dir = Path(cache_dir) / sub
         self.dir.mkdir(parents=True, exist_ok=True)
+
+    def sibling(self, source: str) -> KtcSnapshotStore:
+        """Another source's history in the same cache directory."""
+        return KtcSnapshotStore(self.dir.parent, source=source)
 
     def _path(self, d: date) -> Path:
         return self.dir / f"ktc_{d.isoformat()}.json"
@@ -63,7 +70,9 @@ class KtcSnapshotStore:
             return None
         try:
             rows = json.loads(path.read_text())
-            return {v.normalized_name: v for v in (KTCValue.from_dict(r) for r in rows)}
+            # Redraft files before 2026-12-30 hold display names in this field.
+            return {normalize_player_name(v.normalized_name): v
+                    for v in (KTCValue.from_dict(r) for r in rows)}
         except (OSError, ValueError, KeyError) as e:
             log.warning("KTC snapshot unreadable (%s); ignoring", e)
             return None

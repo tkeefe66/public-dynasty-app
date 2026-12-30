@@ -32,6 +32,40 @@ _SAVED_BOARD_DAYS = 14
 _NFL_STATS_TTL_HISTORICAL = 10 ** 9  # completed weeks never change
 _NFL_REGULAR_WEEKS = 18  # NFL regular season; pre-2021 weeks 18 just fetch empty
 
+def _has_both_formats(values: dict[str, KTCValue]) -> bool:
+    """Whether a FantasyCalc list is whole enough to stand as a day's record.
+
+    Superflex and 1QB are separate requests and either can fail alone. A day is
+    written once, so half a list would keep the full one out for good.
+    """
+    sf = sum(v.superflex_value is not None for v in values.values())
+    one_qb = sum(v.one_qb_value is not None for v in values.values())
+    return bool(values) and min(sf, one_qb) * 2 >= len(values)
+
+
+def _save_fantasycalc_day(snapshot_store, fc_values, fc_picks, raw_players) -> None:
+    """Record today's dynasty list. It cannot be fetched again tomorrow."""
+    from datetime import date
+
+    board = dict(fc_picks)
+    for pid, value in fc_values.items():
+        p = raw_players.get(pid) if isinstance(raw_players.get(pid), dict) else {}
+        name = p.get("full_name") or pid
+        board[pid] = KTCValue(
+            name=name, normalized_name=normalize_player_name(name),
+            position=p.get("position") or "",
+            superflex_value=value.get("superflex"), one_qb_value=value.get("one_qb"))
+    if not _has_both_formats(board):
+        log.warning("FantasyCalc prices not saved today: the list is missing or incomplete")
+        return
+    try:
+        if snapshot_store.sibling("fantasycalc").capture(board, date.today()):
+            log.info("Saved today's FantasyCalc prices: %d players and %d draft picks",
+                     len(fc_values), len(fc_picks))
+    except OSError as e:
+        log.warning("FantasyCalc prices not saved today: %s", e)
+
+
 def is_redraft_chain(chain) -> bool:
     """Is this league redraft *now*? Judged by the latest season in the chain,
     so a league that converted formats is priced by where it currently is.
@@ -327,6 +361,8 @@ async def pull_supporting_data(
             + ("" if pick_value_table else ", which has no draft pick prices"))
 
     raw_players = players if players is not None else await client.get_players()
+    if snapshot_store is not None and not redraft:
+        _save_fantasycalc_day(snapshot_store, fc_values, fc_picks, raw_players)
     ktc_by_player_id: dict[str, KTCValue] = resolve_ktc_to_player_id(ktc_values, raw_players)
     player_value_sources = {pid: "KeepTradeCut" for pid in ktc_by_player_id}
 
@@ -341,7 +377,10 @@ async def pull_supporting_data(
         p = raw_players.get(pid) if isinstance(raw_players.get(pid), dict) else None
         full = (p.get("full_name") if p else "") or pid
         ktc_by_player_id[pid] = KTCValue(
-            name=full, normalized_name=full,
+            # Redraft history is saved and looked up by this name. Dynasty
+            # history is KeepTradeCut's, so a FantasyCalc price must not match
+            # that source's highs and lows.
+            name=full, normalized_name=normalize_player_name(full) if redraft else full,
             position=(p.get("position") if p else "") or "",
             superflex_value=sf, one_qb_value=one_qb,
         )
@@ -356,7 +395,7 @@ async def pull_supporting_data(
         # historical endpoint and capture() only writes today, so at-trade and
         # realized repricing light up for trades made from here forward and
         # stay unavailable for older ones.
-        if snapshot_store is not None and ktc_by_player_id:
+        if snapshot_store is not None and _has_both_formats(ktc_by_player_id):
             from datetime import date as _date
             snapshot_store.capture(ktc_by_player_id, _date.today())
 
