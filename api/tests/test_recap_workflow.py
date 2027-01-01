@@ -555,9 +555,48 @@ async def test_a_piece_refused_over_and_over_waits_longer_each_time(maker, tmp_p
         db.add(RecapProviderAttempt(stage_id=target, episode_id=row.episode_id, operation_id=row.operation_id,
             series_id="series", provider="elevenlabs", account_key="synthetic", worker_id="narrator", epoch=row.epoch,
             authority_digest="x", generation=0, state="rejected", request_digest="x", request_json="{}",
-            pricing_json="{}", receipt_json=dump({"status": 401}), settled_at=now))
+            pricing_json="{}", receipt_json=dump({"status": 422}), settled_at=now))
         row.state, row.reason = "held", "input_revision_required"
     for later, state in ((86399, "held"), (86400, "queued")):
         async with maker.begin() as db:
             await work.retry_refused(db, now + later)
             assert (await db.get(RecapStage, target)).state == state
+
+
+@pytest.mark.asyncio
+async def test_one_piece_asks_for_all_while_the_account_is_out_of_credits(maker, tmp_path, monkeypatch):
+    # Mutation: every waiting week asks on its own clock, or a topped-up
+    # account leaves the other weeks waiting for theirs.
+    _, target = await seed_media(maker, tmp_path, monkeypatch, "narrate")
+    now = stamp()
+
+    def attempt(row, stage_id, state, at, status):
+        return RecapProviderAttempt(stage_id=stage_id, episode_id=row.episode_id, operation_id=row.operation_id,
+            series_id="series", provider="elevenlabs", account_key="synthetic", worker_id="narrator", epoch=row.epoch,
+            authority_digest="x", generation=0, state=state, request_digest="x", request_json="{}",
+            pricing_json="{}", receipt_json=dump({"status": status}), settled_at=at)
+
+    async def queued(at):
+        async with maker.begin() as db:
+            await work.retry_refused(db, at)
+            return {row.id for row in (await db.scalars(select(RecapStage).where(RecapStage.reason == "narration_refused"))).all()}
+
+    async with maker.begin() as db:
+        row = await db.get(RecapStage, target)
+        row.state, row.reason = "held", "input_revision_required"
+        db.add(attempt(row, target, "rejected", now, 401))
+        for index in (1, 2):
+            db.add(RecapStage(id=f"week-{index}", episode_id=row.episode_id, revision=1, kind="narrate", chunk=index,
+                script_id=row.script_id, operation_id=row.operation_id, predecessor_id="", input_json=row.input_json,
+                input_digest=row.input_digest, policy_digest=row.policy_digest, epoch=row.epoch,
+                state="held", reason="input_revision_required"))
+            db.add(attempt(row, f"week-{index}", "rejected", now + index, 401))
+    assert await queued(now + 2 + 6 * 3600 - 1) == set()
+    asked = now + 2 + 6 * 3600
+    assert await queued(asked) == {target}
+    assert await queued(asked + 60) == {target}
+    async with maker.begin() as db:
+        row = await db.get(RecapStage, target)
+        row.state, row.reason = "succeeded", ""
+        db.add(attempt(row, target, "received", asked + 90, 200))
+    assert await queued(asked + 120) == {"week-1", "week-2"}

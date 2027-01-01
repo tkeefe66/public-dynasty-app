@@ -23,10 +23,14 @@ log = logging.getLogger(__name__)
 MEDIA_KINDS = frozenset({"preflight", "narrate", "speech_check", "render", "media_check"})
 LIFECYCLE = {"narrate": "narration", "speech_check": "speech_check", "render": "rendering", "media_check": "media_check"}
 BACKOFF = (60, 300, 900)
-BUSY = ("concurrency_busy", "series_concurrency_busy")
+BUSY = ("concurrency_busy", "series_concurrency_busy", "provider_cooldown")
 BUSY_RETRY = 45      # A script request lasts about a minute.
 UNSENT_RETRY = 3600
 REFUSED_RETRY = (3600, 3 * 3600, 12 * 3600, 86400)  # The last repeats, so a topped-up account just works.
+# A refused account (401, 402, 403; no credits, for one) refuses every piece. One
+# piece asks for all of them, and the first one accepted releases the rest.
+ACCOUNT_REFUSED = (401, 402, 403)
+ACCOUNT_RETRY = (3600, 3 * 3600, 6 * 3600)
 UNSENT_HELD = "paid_checkpoint_reconciliation_required"
 # Held for something only a new script, a restore decision or its own repair ends.
 NOT_PASSING = (UNSENT_HELD, "restore_reapproval_required", "recap_facts_changed", "input_revision_required")
@@ -156,6 +160,10 @@ async def preflight_use(db, episode):
     stages = await active_stages(db, episode.episode_id)
     if head and not any(row.script_id == head.id for row in stages):
         return dict(since=head.created_at)
+    if any(row.state == "held" and row.reason in NOT_PASSING for row in stages):
+        # The steps behind it are queued but cannot run. Renewing their check
+        # every hour used all 12 worker launches of a day on 2026-12-31.
+        return None
     if any(row.state in ("queued", "running") or row.state == "held" and row.reason.startswith("media_qualification")
             for row in stages):
         return dict(since=None)
@@ -422,8 +430,13 @@ async def release_unsent(db, stage_id, generation, epoch, input_digest, *, worke
     if row.kind != "narrate" or await db.scalar(select(RecapProviderAttempt.id).where(
             RecapProviderAttempt.stage_id == row.id)):
         return
+    delay = BUSY_RETRY
+    if reason == "provider_cooldown":  # Known to last: a worker kept waiting for it is a launch wasted.
+        from app.services.generation.provider_control import account_alias, account_control
+        account = await account_control(db, "elevenlabs", account_alias("elevenlabs"))
+        delay = max(delay, account.cooldown_until - now)
     row.generation += 1
-    _ask_again(row, now, reason, BUSY_RETRY)
+    _ask_again(row, now, reason, delay)
 
 
 async def requeue_unsent(db, now):
@@ -434,6 +447,22 @@ async def requeue_unsent(db, now):
     for row in rows:
         _ask_again(row, now, "narration_not_sent", 0)
         log.info("recap narration piece asked for again stage=%s", row.id[:12])
+
+
+async def _account_retry(db, now):
+    """When a refused account may be asked again, and when it last accepted a piece."""
+    attempts = (await db.scalars(select(RecapProviderAttempt).where(
+        RecapProviderAttempt.provider == "elevenlabs", RecapProviderAttempt.settled_at > 0))).all()
+    accepted = max((a.settled_at for a in attempts if a.state == "received"), default=0)
+    refused = [a for a in attempts if a.state == "rejected" and a.settled_at > accepted
+        and json.loads(a.receipt_json or "{}").get("status") in ACCOUNT_REFUSED]
+    if not refused:
+        return now, accepted
+    # A piece asked again waits under its own time until it is answered.
+    asked = await db.scalar(select(func.max(RecapStage.next_attempt_at)).where(
+        RecapStage.id.in_({a.stage_id.split(":refused:")[0] for a in refused if ":refused:" in a.stage_id}))) or 0
+    last = max(asked, *(a.settled_at for a in refused))
+    return last + ACCOUNT_RETRY[min(len(refused), len(ACCOUNT_RETRY)) - 1], accepted
 
 
 async def retry_refused(db, now):
@@ -449,7 +478,8 @@ async def retry_refused(db, now):
         RecapProviderAttempt.stage_id == RecapStage.id).where(RecapStage.kind == "narrate",
         RecapStage.state == "held", RecapStage.reason == "input_revision_required",
         RecapProviderAttempt.state == "rejected", RecapProviderAttempt.settled_at > 0)
-        .order_by(RecapProviderAttempt.settled_at).limit(10))).all()
+        .order_by(RecapProviderAttempt.settled_at).limit(50))).all()
+    account_due, accepted = await _account_retry(db, now) if rows else (0, 0)
     for row, attempt in rows:
         receipt = json.loads(attempt.receipt_json or "{}")
         if (not 400 <= int(receipt.get("status") or 0) < 500 or receipt.get("metering") or receipt.get("asset")
@@ -457,7 +487,12 @@ async def retry_refused(db, now):
             continue
         tries = await db.scalar(select(func.count()).select_from(RecapProviderAttempt).where(
             RecapProviderAttempt.stage_id.like(row.id + ":refused:%")))
-        if now < attempt.settled_at + REFUSED_RETRY[min(tries, len(REFUSED_RETRY) - 1)]:
+        if receipt["status"] in ACCOUNT_REFUSED:
+            if accepted <= attempt.settled_at:
+                if now < account_due:
+                    continue
+                account_due = now + 1  # This one asks for all of them.
+        elif now < attempt.settled_at + REFUSED_RETRY[min(tries, len(REFUSED_RETRY) - 1)]:
             continue
         attempt.stage_id, attempt.cost_microusd = f"{row.id}:refused:{tries + 1}", 0
         await reopen_allocation(db, attempt.id)

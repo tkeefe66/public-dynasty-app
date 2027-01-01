@@ -355,3 +355,20 @@ def test_the_owner_accepted_one_week():
     # Mutation: widen the exception without the owner.
     from app.services.recap_video.text_authority import OWNER_ACCEPTED_WEEKS
     assert OWNER_ACCEPTED_WEEKS == {(2026, 2)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason,expected", [("input_revision_required", 0), ("", 1)])
+async def test_a_video_waiting_for_narration_credits_renews_no_check(maker, tmp_path, monkeypatch, reason, expected):
+    # Mutation: renew hourly for queued steps behind a refused one (2026-12-31:
+    # three such weeks used every worker launch of the day).
+    ident, clock = await ready_episode(maker, tmp_path, monkeypatch)
+    async with maker.begin() as db:
+        (await db.get(RecapEpisode, ident)).lifecycle = "narration"
+        for chunk, kind in enumerate(("narrate", "speech_check")):
+            db.add(RecapStage(id=kind, episode_id=ident, revision=1, kind=kind, chunk=chunk, script_id="script",
+                operation_id="job", predecessor_id="narrate" if chunk else "", input_json="{}", input_digest="x",
+                policy_digest="x", epoch="test-epoch", state="held" if reason and not chunk else "queued",
+                reason="" if chunk else reason))
+    await w.advance_media(maker)
+    assert len(await preflights(maker)) == expected

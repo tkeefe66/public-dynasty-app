@@ -147,7 +147,7 @@ def test_a_refused_media_step_logs_its_reason(caplog):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('code,state',[('series_concurrency_busy','queued'),('monthly_limit_reached','running')])
+@pytest.mark.parametrize('code,state',[('series_concurrency_busy','queued'),('provider_cooldown','queued'),('monthly_limit_reached','running')])
 async def test_a_busy_league_releases_the_narration_piece(app,maker,tmp_path,monkeypatch,code,state):
     # Mutation: the worker drops a refused piece and it stays leased until it is parked for good.
     from app.routes import media_worker as routes
@@ -156,6 +156,11 @@ async def test_a_busy_league_releases_the_narration_piece(app,maker,tmp_path,mon
     monkeypatch.setenv('TRADE_GRADER_MEDIA_WORKER_ID','narrator')
     monkeypatch.setenv('TRADE_GRADER_MEDIA_WORKER_CAPABILITIES','narrate')
     monkeypatch.setattr(routes,'get_sessionmaker',lambda:maker)
+    from app.services.generation.provider_control import account_alias, account_control
+    until=stamp()+3600
+    async with maker.begin() as db:
+        # Mutation: keep a launched worker waiting 45 seconds at a time for a whole hour.
+        (await account_control(db,'elevenlabs',account_alias('elevenlabs'))).cooldown_until=until
     async with maker.begin() as db: lease=await work.claim_stage(db,'narrator',{'narrate'},stamp())
     async def refuse(*args,**kwargs): raise work.Held(code)
     monkeypatch.setattr(work,'authorize_dispatch',refuse)
@@ -165,3 +170,4 @@ async def test_a_busy_league_releases_the_narration_piece(app,maker,tmp_path,mon
     async with maker() as db:
         row=await db.get(RecapStage,stage_id)
         assert row.state==state and (state=='running' or row.next_attempt_at>stamp())
+        assert code!='provider_cooldown' or row.next_attempt_at==until
